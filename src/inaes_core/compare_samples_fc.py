@@ -53,6 +53,9 @@ class CompareSamplesFilter:
     selected_sizes: Sequence[str]
     selected_dilutions: Sequence[str]
     max_samples: int = 30
+    # False keeps the historical behaviour (control rows dropped). True keeps the
+    # control rows of the selected samples, trimmed like every other curve.
+    show_control: bool = False
 
 
 def available_cmp_options(curves_df: pd.DataFrame) -> dict[str, list[str]]:
@@ -87,6 +90,11 @@ def _trim_5_95_within_curve(g: pd.DataFrame) -> pd.DataFrame:
     return g2.iloc[lo:hi]
 
 
+def _with_control_suffix(curve_id: pd.Series, control_norm: pd.Series) -> pd.Series:
+    is_ctrl = control_norm.astype(str) == "Yes"
+    return curve_id.where(~is_ctrl, curve_id.astype(str) + "|control")
+
+
 def prepare_compare_samples_points(
     curves_df: pd.DataFrame,
     flt: CompareSamplesFilter,
@@ -103,7 +111,8 @@ def prepare_compare_samples_points(
     d = d[np.isfinite(d["Freezing.temperature"]) & np.isfinite(d["nm"]) & (d["nm"] > 0)].copy()
 
     d["Control_norm"] = d["Control"].map(_coerce_control_text).where(lambda s: s.isin(["Yes", "No"]), "No").astype(str)
-    d = d[d["Control_norm"] != "Yes"].copy()
+    if not flt.show_control:
+        d = d[d["Control_norm"] != "Yes"].copy()
 
     if "Location" in d.columns:
         d["Location"] = d["Location"].astype(str)
@@ -143,6 +152,11 @@ def prepare_compare_samples_points(
         + "|"
         + d["Location"].astype(str)
     )
+    if flt.show_control:
+        # Controls often share the Sample name of a real sample (e.g. Milliq_S2_b5
+        # -> S2): keep them as separate curves so they never change the trimming
+        # of the sample's own curve.
+        d["Curve_ID"] = _with_control_suffix(d["Curve_ID"], d["Control_norm"])
     d = d.groupby("Curve_ID", group_keys=False).apply(_trim_5_95_within_curve)
 
     if "Curve_ID" not in d.columns:
@@ -160,6 +174,8 @@ def prepare_compare_samples_points(
                 + "|"
                 + d["Location"].astype(str)
             )
+            if flt.show_control:
+                d["Curve_ID"] = _with_control_suffix(d["Curve_ID"], d["Control_norm"])
 
     if len(d) == 0:
         raise ValueError("No points after 5–95% trimming.")
@@ -173,4 +189,7 @@ def prepare_compare_samples_points(
         f"rows={len(d)} | curves={n_curves} | samples={selected_samples} | "
         f"sizes={selected_sizes} | dilutions={selected_dils} | color_by={color_by}"
     )
+    if flt.show_control:
+        status += f" | show_control=True | control_rows={int((d['Control_norm'] == 'Yes').sum())}"
+
     return d, status, color_by

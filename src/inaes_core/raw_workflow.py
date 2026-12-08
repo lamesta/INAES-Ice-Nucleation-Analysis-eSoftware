@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from inaes_core.contracts import NO_LOCATION, NO_SIZE, normalize_sample_type
 from inaes_core.curves_mapping import (
+    assign_size_location_by_sample_type,
     _build_sample_id_for_curves,
     _clean_mapping_value,
     _coerce_control_text,
@@ -32,14 +34,17 @@ RAW_VALI_METHOD_OPTIONS: list[tuple[str, str]] = [
     ("Purified protein N_n (per molecule)", "protein_molecules_nn"),
     ("Air-volume INP (filter wash-off)", "air_washoff"),
     ("Air-volume INP (filter drop-on)", "air_drop_on"),
-    ("Custom dose-per-droplet X (generic nX = Λ/X)", "custom_dose"),
+    ("Custom dose-per-droplet X (generic nX = Λ·d/X)", "custom_dose"),
 ]
 
 RAW_VALI_METHOD_HELP: dict[str, str] = {
     "mass_concentration_nm": "nM = -(1/V) ln(1-FF) * (d / c_m).",
-    "liquid_volume": "K(T) = -(1/V) ln(1-FF).",
-    "mass_extraction_nm": "nM = -ln(1-FF)/(30*10^-3) * (Water_volume/Soil_mass) * Dilution.factor.",
-    "surface_area_direct": "n_s(T) = -ln(1-FF) / A_per_droplet.",
+    "liquid_volume": "K(T) = -(1/V) ln(1-FF) * d.",
+    "mass_extraction_nm": (
+        "nM = -ln(1-FF)/V * (Water_volume/Soil_mass) * Dilution.factor, with V the droplet volume in mL "
+        "(Micro-PINGUIN: 30 µL = 30*10^-3 mL)."
+    ),
+    "surface_area_direct": "n_s(T) = -ln(1-FF) * d / A_per_droplet (A of the undiluted sample).",
     "surface_area_bet_from_mass": "n_s,BET = nM / theta (BET area).",
     "cell_concentration": "n_cell(T) = -(1/V) ln(1-FF) * (d / c_cells).",
     "fungal_biomass_nm": (
@@ -53,9 +58,9 @@ RAW_VALI_METHOD_HELP: dict[str, str] = {
         "N_drop = c_mol * Vdrop * N_A (molar concentration). Ice nucleation site density per molecule "
         "(Hartmann et al. 2022, Front. Microbiol. 13:872306)."
     ),
-    "air_washoff": "N_INP = -ln(1-FF) * (Vwash / (Vdrop * x * Vs)).",
-    "air_drop_on": "N_INP = -ln(1-FF) * (A_filter / (alpha * Vs)).",
-    "custom_dose": "nX(T) = -ln(1-FF) / X.",
+    "air_washoff": "N_INP = -ln(1-FF) * d * (Vwash / (Vdrop * x * Vs)).",
+    "air_drop_on": "N_INP = -ln(1-FF) * d * (A_filter / (alpha * Vs)).",
+    "custom_dose": "nX(T) = -ln(1-FF) * d / X (X of the undiluted sample).",
 }
 
 RAW_VALI_METHOD_AXIS_META: dict[str, dict[str, str]] = {
@@ -133,6 +138,8 @@ class RawAnalyzeConfig:
     use_location_grouping: bool = True
     location_single_label: Any = None
     manual_location_value: Any = None
+    # "environmental" / "laboratory"; None keeps the legacy grouping flags.
+    sample_type: Any = None
     auto_control_from_sample: bool = True
     control_detection_keywords: Any = None
     method: Any = "mass_extraction_nm"
@@ -154,6 +161,32 @@ class RawAnalyzeConfig:
     protein_mass_conc_mg_per_ml: Any = None
     protein_molar_mass_kda: Any = None
     protein_molar_conc_um: Any = None
+    # Per-sample settings from the sample sheet, keyed by the original sample
+    # name (RAW "Content"): {name: {"dilution": float, "control": "Yes"|"No",
+    # "method": str, "params": {<field of this config>: value}}}. Samples with no
+    # "method" use the run-level method and parameters above.
+    # None/empty leaves the analysis exactly as before.
+    sample_overrides: Any = None
+
+
+# Config fields a sample may override together with its own method.
+SAMPLE_PARAM_FIELDS: tuple[str, ...] = (
+    "wash_volume_ml",
+    "sample_mass_g",
+    "mass_conc_g_per_ml",
+    "cell_conc_per_ml",
+    "area_per_drop_m2",
+    "bet_area_m2_per_g",
+    "air_filter_fraction_x",
+    "air_sampled_volume_L",
+    "filter_exposed_area",
+    "droplet_footprint_area",
+    "custom_dose_per_drop",
+    "protein_input_mode",
+    "protein_mass_conc_mg_per_ml",
+    "protein_molar_mass_kda",
+    "protein_molar_conc_um",
+)
 
 
 AVOGADRO_PER_MOL = 6.02214076e23
@@ -318,7 +351,20 @@ def _extract_and_standardize_raw_df(df_raw: pd.DataFrame, cfg: RawAnalyzeConfig)
     if manual_size_raw and not manual_size_norm:
         manual_size_norm = manual_size_raw
 
-    if not use_size_grouping_b:
+    sample_type_norm = normalize_sample_type(cfg.sample_type)
+    if sample_type_norm is not None:
+        warnings.extend(
+            assign_size_location_by_sample_type(
+                df,
+                sample_type=sample_type_norm,
+                size_mapped="Size" in df.columns,
+                location_mapped="Location" in df.columns,
+                parsed_size=parsed_size,
+                manual_size=cfg.manual_size_value,
+                manual_location=cfg.manual_location_value,
+            )
+        )
+    elif not use_size_grouping_b:
         df["Size"] = "b_5_m"
     elif not size_mapped:
         if manual_size_norm:
@@ -333,7 +379,7 @@ def _extract_and_standardize_raw_df(df_raw: pd.DataFrame, cfg: RawAnalyzeConfig)
         | (df["Size"].astype(str).str.strip() == "")
         | (df["Size"].astype(str).str.lower() == "nan")
     )
-    if use_size_grouping_b and missing_size.any():
+    if sample_type_norm is None and use_size_grouping_b and missing_size.any():
         if manual_size_norm:
             df.loc[missing_size, "Size"] = manual_size_norm
         fill_with_parsed = parsed_size.where(parsed_size.notna())
@@ -345,11 +391,13 @@ def _extract_and_standardize_raw_df(df_raw: pd.DataFrame, cfg: RawAnalyzeConfig)
         | (df["Size"].astype(str).str.strip() == "")
         | (df["Size"].astype(str).str.lower() == "nan")
     )
-    if use_size_grouping_b and still_missing_size.any():
+    if sample_type_norm is None and use_size_grouping_b and still_missing_size.any():
         df.loc[still_missing_size, "Size"] = "b_5_m"
 
     manual_loc = str(cfg.manual_location_value or "").strip()
-    if not use_location_grouping_b:
+    if sample_type_norm is not None:
+        pass  # Location already assigned with Size above.
+    elif not use_location_grouping_b:
         loc_label = str(cfg.location_single_label or "").strip() or "(single_location)"
         df["Location"] = loc_label
     elif "Location" not in df.columns:
@@ -521,16 +569,20 @@ def _compute_raw_vali_normalized_df(df_std: pd.DataFrame, cfg: RawAnalyzeConfig)
         x_dose = (c_m / dil) * v_drop_ml
         return _finalize(lam / x_dose, label="nM", units="g^-1")
     if m == "liquid_volume":
-        x_dose = pd.Series(v_drop_ml, index=df.index, dtype=float)
-        return _finalize(lam / x_dose, label="K", units="mL^-1")
+        # Per mL of the undiluted liquid: a droplet of dilution d holds V/d of it.
+        return _finalize(lam * dil / v_drop_ml, label="K", units="mL^-1")
     if m == "mass_extraction_nm":
         water_volume = _safe_float(cfg.wash_volume_ml, name="Water_volume (mL)", positive=True)
         soil_mass = _safe_float(cfg.sample_mass_g, name="Soil_mass (g)", positive=True)
-        nm_scale = (water_volume / soil_mass) * dil / (30.0 * (10.0 ** -3.0))
+        # Droplet volume of the platform setup (Micro-PINGUIN: 30 µL, the value
+        # this formula used as a constant before).
+        nm_scale = (water_volume / soil_mass) * dil / v_drop_ml
         return _finalize(lam * nm_scale, label="nM", units="g^-1")
     if m == "surface_area_direct":
+        # A_per_droplet refers to the undiluted sample: a droplet of dilution d
+        # holds A/d.
         a_drop = _safe_float(cfg.area_per_drop_m2, name="Area per droplet (m²/drop)", positive=True)
-        return _finalize(lam / pd.Series(a_drop, index=df.index, dtype=float), label="n_s", units="m^-2")
+        return _finalize(lam * dil / a_drop, label="n_s", units="m^-2")
     if m == "surface_area_bet_from_mass":
         c_m = _safe_float(cfg.mass_conc_g_per_ml, name="Mass concentration c_m (g/mL)", positive=True)
         theta = _safe_float(cfg.bet_area_m2_per_g, name="BET area theta (m²/g)", positive=True)
@@ -574,23 +626,167 @@ def _compute_raw_vali_normalized_df(df_std: pd.DataFrame, cfg: RawAnalyzeConfig)
         if x_frac > 1:
             raise ValueError("Filter fraction x must be <= 1.")
         v_air_l = _safe_float(cfg.air_sampled_volume_L, name="Sampled air volume (L)", positive=True)
+        # Each droplet of a dilution series holds 1/d of the wash suspension, so the
+        # count is scaled back by d (without it every dilution collapses onto the
+        # same range and the spectrum looks like a frozen-fraction curve).
         scale = v_wash_ml / (v_drop_ml * x_frac * v_air_l)
-        return _finalize(lam * scale, label="N_INP_air", units="L^-1")
+        return _finalize(lam * scale * dil, label="N_INP_air", units="L^-1")
     if m == "air_drop_on":
         a_filter = _safe_float(cfg.filter_exposed_area, name="Exposed filter area", positive=True)
         a_alpha = _safe_float(cfg.droplet_footprint_area, name="Droplet footprint area", positive=True)
         v_air_l = _safe_float(cfg.air_sampled_volume_L, name="Sampled air volume (L)", positive=True)
+        # d = 1 for droplets placed directly on the filter (value unchanged); for a
+        # diluted suspension the count is scaled back by d as in the wash-off case.
         scale = (a_filter / a_alpha) / v_air_l
-        return _finalize(lam * scale, label="N_INP_air", units="L^-1")
+        return _finalize(lam * scale * dil, label="N_INP_air", units="L^-1")
     if m == "custom_dose":
+        # X refers to the undiluted sample: a droplet of dilution d holds X/d.
         x_custom = _safe_float(cfg.custom_dose_per_drop, name="Custom dose per droplet X", positive=True)
-        return _finalize(lam / pd.Series(x_custom, index=df.index, dtype=float), label="nX", units="X^-1")
+        return _finalize(lam * dil / x_custom, label="nX", units="X^-1")
     raise ValueError(f"Unsupported normalization method: {m}")
+
+
+def apply_sample_overrides(df_std: pd.DataFrame, overrides: Any) -> tuple[pd.DataFrame, list[str]]:
+    """Apply sample-sheet corrections (dilution factor, control flag, size,
+    location) to a standardized RAW table, matching rows by their original
+    sample name.
+
+    Only the 'Dilution.factor'/'Dilution', 'Control', 'Size' and 'Location'
+    columns change; the normalization formulas then use the corrected values
+    as usual. 'sample_type' in a spec is informational (the sheet already
+    turns it into explicit size / location values).
+    """
+    warnings: list[str] = []
+    if not isinstance(overrides, dict) or not overrides or df_std is None or len(df_std) == 0:
+        return df_std, warnings
+    df = df_std.copy()
+    names = (df["Sample.name"] if "Sample.name" in df.columns else df["Sample"]).astype(str)
+    n_dil = 0
+    n_ctrl = 0
+    n_group = 0
+    unmatched: list[str] = []
+    for name, spec in overrides.items():
+        if not isinstance(spec, dict):
+            continue
+        mask = names == str(name)
+        if not bool(mask.any()):
+            unmatched.append(str(name))
+            continue
+        if spec.get("dilution") is not None:
+            d = float(spec["dilution"])
+            if not np.isfinite(d) or d <= 0:
+                raise ValueError(f"Invalid dilution factor for '{name}': {spec['dilution']}")
+            df.loc[mask, "Dilution.factor"] = d
+            if "Dilution" in df.columns:
+                df.loc[mask, "Dilution"] = d
+            n_dil += 1
+        ctrl = spec.get("control")
+        if ctrl is not None:
+            c = _coerce_control_text(ctrl)
+            if c not in {"Yes", "No"}:
+                raise ValueError(f"Invalid control flag for '{name}': {ctrl}")
+            df.loc[mask, "Control"] = c
+            n_ctrl += 1
+        changed_group = False
+        if "size" in spec:
+            raw_size = str(spec.get("size") if spec.get("size") is not None else "").strip()
+            size_val = NO_SIZE if raw_size in {"", NO_SIZE} else (_normalize_size_label(raw_size) or NO_SIZE)
+            df.loc[mask, "Size"] = size_val
+            changed_group = True
+        if "location" in spec:
+            loc_val = str(spec.get("location") if spec.get("location") is not None else "").strip() or NO_LOCATION
+            df.loc[mask, "Location"] = loc_val
+            changed_group = True
+        if changed_group:
+            n_group += 1
+    n_meth = sum(1 for v in overrides.values() if isinstance(v, dict) and str(v.get("method") or "").strip())
+    if n_dil or n_ctrl or n_meth or n_group:
+        txt = f"Sample sheet corrections applied: dilution x{n_dil}, control x{n_ctrl}, own normalization x{n_meth}"
+        if n_group:
+            txt += f", type/size/location x{n_group}"
+        warnings.append(txt + ".")
+    if unmatched:
+        shown = ", ".join(unmatched[:5]) + (" ..." if len(unmatched) > 5 else "")
+        warnings.append(f"{len(unmatched)} sample sheet corrections did not match any sample: {shown}")
+    return df, warnings
+
+
+def _sample_method_groups(df_std: pd.DataFrame, cfg: RawAnalyzeConfig) -> list[tuple[pd.Index, RawAnalyzeConfig, list[str]]] | None:
+    """Split rows by effective (method, parameters) when some samples have their
+    own normalization. Returns None when every sample uses the run settings."""
+    overrides = cfg.sample_overrides if isinstance(cfg.sample_overrides, dict) else {}
+    per_sample = {
+        str(k): v for k, v in overrides.items() if isinstance(v, dict) and str(v.get("method") or "").strip()
+    }
+    if not per_sample:
+        return None
+    names = (df_std["Sample.name"] if "Sample.name" in df_std.columns else df_std["Sample"]).astype(str)
+    base = replace(cfg, sample_overrides=None)
+    groups: dict[tuple, tuple[RawAnalyzeConfig, list[str]]] = {}
+    for name in pd.unique(names):
+        spec = per_sample.get(str(name))
+        if spec is None:
+            key: tuple = ("__run__",)
+            sub_cfg = base
+        else:
+            method = str(spec["method"]).strip()
+            if method not in RAW_VALI_METHOD_HELP:
+                raise ValueError(f"Unknown normalization method for '{name}': {method}")
+            params = spec.get("params") if isinstance(spec.get("params"), dict) else {}
+            bad = sorted(set(params) - set(SAMPLE_PARAM_FIELDS))
+            if bad:
+                raise ValueError(f"Unknown parameters for '{name}': {bad}")
+            key = (method, tuple(sorted((k, str(v)) for k, v in params.items())))
+            sub_cfg = replace(base, method=method, **params)
+        if key not in groups:
+            groups[key] = (sub_cfg, [])
+        groups[key][1].append(str(name))
+    out: list[tuple[pd.Index, RawAnalyzeConfig, list[str]]] = []
+    for key, (sub_cfg, members) in groups.items():
+        idx = df_std.index[names.isin(members).to_numpy()]
+        out.append((idx, sub_cfg, members))
+    return out
+
+
+def _compute_per_sample_normalization(
+    df_std: pd.DataFrame, groups: list[tuple[pd.Index, RawAnalyzeConfig, list[str]]]
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    parts: list[pd.DataFrame] = []
+    warnings: list[str] = []
+    counts: list[str] = []
+    for idx, sub_cfg, members in groups:
+        try:
+            part, meta = _compute_raw_vali_normalized_df(df_std.loc[idx], sub_cfg)
+        except ValueError as exc:
+            shown = ", ".join(members[:4]) + (" ..." if len(members) > 4 else "")
+            raise ValueError(f"{exc} (samples: {shown})") from None
+        parts.append(part)
+        warnings.extend(meta.get("warnings") or [])
+        counts.append(f"{meta.get('method')} -> {meta.get('label')} [{meta.get('units')}] x{len(members)}")
+    df_out = pd.concat(parts).loc[df_std.index]
+    first = groups[0][1]
+    meta_all = {
+        "method": "per-sample (" + "; ".join(counts) + ")",
+        "label": "mixed",
+        "units": "mixed",
+        "N0": _safe_int(first.n0, name="N0", positive=True),
+        "droplet_volume_ul": _safe_float(first.droplet_volume_ul, name="Droplet volume (µL)", positive=True),
+        "warnings": list(dict.fromkeys(warnings)),
+        "extra_note": "",
+    }
+    return df_out, meta_all
 
 
 def compute_analyzed_curves_from_raw(raw_df: pd.DataFrame, cfg: RawAnalyzeConfig) -> tuple[pd.DataFrame, str]:
     df_std, warnings = _extract_and_standardize_raw_df(raw_df, cfg)
-    df_out, meta = _compute_raw_vali_normalized_df(df_std, cfg)
+    if cfg.sample_overrides:
+        df_std, override_warnings = apply_sample_overrides(df_std, cfg.sample_overrides)
+        warnings = warnings + override_warnings
+    groups = _sample_method_groups(df_std, cfg) if cfg.sample_overrides else None
+    if groups is None:
+        df_out, meta = _compute_raw_vali_normalized_df(df_std, cfg)
+    else:
+        df_out, meta = _compute_per_sample_normalization(df_std, groups)
     all_warnings = warnings + list(meta.get("warnings") or [])
     warn_txt = ""
     if all_warnings:

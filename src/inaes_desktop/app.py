@@ -121,7 +121,7 @@ def run() -> None:
     app.setApplicationDisplayName("INAES")
     app.setOrganizationName("INAES")
     _apply_app_icon(app)
-    apply_builtin_theme(app, "inaes_dark", font_size=13, compact=False)
+    apply_builtin_theme(app, "inaes_light", font_size=13, compact=False)
 
     finish_splash = None
     startup_warnings: list[str] = []

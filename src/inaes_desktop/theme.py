@@ -145,15 +145,15 @@ QPushButton[chipAction="true"] {
 QPushButton[chipAction="true"]:hover { border-color: #2563eb; color: #bcd2ff; background: rgba(37, 99, 235, 0.12); }
 QGroupBox#FlatGroup { border: none; background: transparent; margin: 0; padding: 22px 0 0 0; }
 QGroupBox#FlatGroup::title { left: 0px; top: 2px; }
-QCheckBox::indicator, QGroupBox::indicator {
+QCheckBox::indicator, QGroupBox::indicator, QTableView::indicator {
     width: 16px;
     height: 16px;
     border-radius: 4px;
     border: 1px solid #46566e;
     background: #0b1220;
 }
-QCheckBox::indicator:hover, QGroupBox::indicator:hover { border-color: #2563eb; }
-QCheckBox::indicator:checked, QGroupBox::indicator:checked {
+QCheckBox::indicator:hover, QGroupBox::indicator:hover, QTableView::indicator:hover { border-color: #2563eb; }
+QCheckBox::indicator:checked, QGroupBox::indicator:checked, QTableView::indicator:checked {
     background: #2563eb;
     border: 4px solid #0b1220;
     outline: 1px solid #2563eb;
@@ -163,6 +163,58 @@ QWidget#ChipArea { background: transparent; }
 QLabel[caption="true"] { color: #7e90ab; font-size: 11px; }
 QLabel[pageTitle="true"] { color: #eef2f7; font-size: 17px; font-weight: 650; }
 QLabel[pageSubtitle="true"] { color: #93a4bd; font-size: 12px; }
+QPushButton[segment="first"], QPushButton[segment="middle"], QPushButton[segment="last"] {
+    background: transparent;
+    border: 1px solid #46566e;
+    border-radius: 0px;
+    color: #93a4bd;
+    padding: 5px 14px;
+    min-height: 24px;
+    font-weight: 500;
+}
+QPushButton[segment="first"] { border-top-left-radius: 9px; border-bottom-left-radius: 9px; }
+QPushButton[segment="last"] { border-top-right-radius: 9px; border-bottom-right-radius: 9px; }
+QPushButton[segment="middle"], QPushButton[segment="last"] { border-left: none; }
+QPushButton[segment="first"]:hover, QPushButton[segment="middle"]:hover, QPushButton[segment="last"]:hover {
+    background: rgba(37, 99, 235, 0.14);
+    color: #e5e7eb;
+}
+QPushButton[segment="first"]:checked, QPushButton[segment="middle"]:checked, QPushButton[segment="last"]:checked {
+    background: #2563eb;
+    color: #ffffff;
+    font-weight: 600;
+}
+QLabel[sectionLabel="true"] { color: #93c5fd; font-weight: 600; padding-top: 4px; }
+QToolButton#AdvancedToggle {
+    color: #93c5fd;
+    background: transparent;
+    border: none;
+    padding: 2px 0px;
+    font-weight: 600;
+}
+QToolButton#AdvancedToggle:hover { color: #e5e7eb; }
+QFrame#ActiveStrip {
+    background: #0f1a33;
+    border: 1px solid #334155;
+    border-radius: 10px;
+}
+QFrame#CardSeparator { border: none; background: #334155; max-height: 1px; min-height: 1px; }
+QWidget#CardBody { background: transparent; }
+QFrame#CollapsibleSection {
+    background: #111827;
+    border: 1px solid #334155;
+    border-radius: 12px;
+}
+QToolButton#SectionToggle {
+    color: #93c5fd;
+    background: transparent;
+    border: none;
+    padding: 6px 0px;
+    font-weight: 600;
+    text-align: left;
+}
+QToolButton#SectionToggle:hover { color: #e5e7eb; }
+QGroupBox#SectionBody { background: transparent; border: none; margin: 0px; padding: 0px; }
 """
 
 
@@ -305,15 +357,15 @@ QPushButton[chipAction="true"] {
 QPushButton[chipAction="true"]:hover { border-color: #2563eb; color: #1d4ed8; background: rgba(37, 99, 235, 0.08); }
 QGroupBox#FlatGroup { border: none; background: transparent; margin: 0; padding: 22px 0 0 0; }
 QGroupBox#FlatGroup::title { left: 0px; top: 2px; }
-QCheckBox::indicator, QGroupBox::indicator {
+QCheckBox::indicator, QGroupBox::indicator, QTableView::indicator {
     width: 16px;
     height: 16px;
     border-radius: 4px;
     border: 1px solid #cbd7e6;
     background: #ffffff;
 }
-QCheckBox::indicator:hover, QGroupBox::indicator:hover { border-color: #2563eb; }
-QCheckBox::indicator:checked, QGroupBox::indicator:checked {
+QCheckBox::indicator:hover, QGroupBox::indicator:hover, QTableView::indicator:hover { border-color: #2563eb; }
+QCheckBox::indicator:checked, QGroupBox::indicator:checked, QTableView::indicator:checked {
     background: #2563eb;
     border: 4px solid #ffffff;
     outline: 1px solid #2563eb;
@@ -323,6 +375,58 @@ QWidget#ChipArea { background: transparent; }
 QLabel[caption="true"] { color: #475569; font-size: 11px; }
 QLabel[pageTitle="true"] { color: #0f172a; font-size: 17px; font-weight: 650; }
 QLabel[pageSubtitle="true"] { color: #5b6b82; font-size: 12px; }
+QPushButton[segment="first"], QPushButton[segment="middle"], QPushButton[segment="last"] {
+    background: #ffffff;
+    border: 1px solid #cbd7e6;
+    border-radius: 0px;
+    color: #475569;
+    padding: 5px 14px;
+    min-height: 24px;
+    font-weight: 500;
+}
+QPushButton[segment="first"] { border-top-left-radius: 9px; border-bottom-left-radius: 9px; }
+QPushButton[segment="last"] { border-top-right-radius: 9px; border-bottom-right-radius: 9px; }
+QPushButton[segment="middle"], QPushButton[segment="last"] { border-left: none; }
+QPushButton[segment="first"]:hover, QPushButton[segment="middle"]:hover, QPushButton[segment="last"]:hover {
+    background: rgba(37, 99, 235, 0.08);
+    color: #1d4ed8;
+}
+QPushButton[segment="first"]:checked, QPushButton[segment="middle"]:checked, QPushButton[segment="last"]:checked {
+    background: #2563eb;
+    color: #ffffff;
+    font-weight: 600;
+}
+QLabel[sectionLabel="true"] { color: #1d4ed8; font-weight: 600; padding-top: 4px; }
+QToolButton#AdvancedToggle {
+    color: #1d4ed8;
+    background: transparent;
+    border: none;
+    padding: 2px 0px;
+    font-weight: 600;
+}
+QToolButton#AdvancedToggle:hover { color: #1d4ed8; }
+QFrame#ActiveStrip {
+    background: #eef4ff;
+    border: 1px solid #c7d7f5;
+    border-radius: 10px;
+}
+QFrame#CardSeparator { border: none; background: #e2e8f0; max-height: 1px; min-height: 1px; }
+QWidget#CardBody { background: transparent; }
+QFrame#CollapsibleSection {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+}
+QToolButton#SectionToggle {
+    color: #1d4ed8;
+    background: transparent;
+    border: none;
+    padding: 6px 0px;
+    font-weight: 600;
+    text-align: left;
+}
+QToolButton#SectionToggle:hover { color: #1741a6; }
+QGroupBox#SectionBody { background: transparent; border: none; margin: 0px; padding: 0px; }
 """
 
 
@@ -428,16 +532,16 @@ def available_builtin_themes() -> list[tuple[str, str]]:
 
 def apply_builtin_theme(
     app: QApplication,
-    theme_key: str = "inaes_dark",
+    theme_key: str = "inaes_light",
     *,
     font_size: int = 13,
     compact: bool = False,
     high_contrast: bool = False,
     control_thickness: int = 1,
 ) -> None:
-    key = str(theme_key or "inaes_dark")
+    key = str(theme_key or "inaes_light")
     if key not in BUILTIN_THEMES:
-        key = "inaes_dark"
+        key = "inaes_light"
     base = BUILTIN_THEMES[key]["stylesheet"]
     extra = _compose_overlay(
         compact=compact,
@@ -568,7 +672,7 @@ def apply_appearance(
             return True, msg
         apply_builtin_theme(
             app,
-            theme_key=builtin_theme or "inaes_dark",
+            theme_key=builtin_theme or "inaes_light",
             font_size=font_size,
             compact=compact,
             high_contrast=high_contrast,
@@ -577,7 +681,7 @@ def apply_appearance(
         return False, f"{msg} Fallback to built-in theme."
     apply_builtin_theme(
         app,
-        theme_key=builtin_theme or "inaes_dark",
+        theme_key=builtin_theme or "inaes_light",
         font_size=font_size,
         compact=compact,
         high_contrast=high_contrast,

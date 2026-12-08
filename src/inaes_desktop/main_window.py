@@ -20,11 +20,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from PySide6.QtCore import Qt, QEvent, QRect, QSize, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QDoubleValidator, QIntValidator
+from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QDoubleValidator, QIntValidator, QPainter
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -63,7 +64,12 @@ import plotly.graph_objects as go
 import plotly.express as px
 from plotly.subplots import make_subplots
 
-from inaes_core.boxplots import BoxplotConfig, available_group_columns, prepare_boxplot_points
+from inaes_core.boxplots import (
+    BoxplotConfig,
+    available_group_columns,
+    is_nm_temperature_metric,
+    prepare_boxplot_points,
+)
 from inaes_core.curves_mapping import CurvesMappingConfig, standardize_curves_df, suggest_curves_column_mapping
 from inaes_core.compare_samples_fc import (
     CompareSamplesFilter,
@@ -112,7 +118,12 @@ from inaes_core.kneepoint_report import (
     kp_build_single_sample_figure,
     kp_summary_row,
 )
-from inaes_core.metadata_nm import compute_metadata_with_nm
+from inaes_core.metadata_nm import (
+    compute_metadata_with_nm,
+    compute_nm_at_temperatures,
+    nm_metric_name_for_temp,
+    parse_temperature_list,
+)
 from inaes_core.raw_workflow import (
     MERGE_MAPPING_SKIP,
     RAW_ANALYZED_MERGE_FIELDS,
@@ -125,6 +136,20 @@ from inaes_core.raw_workflow import (
     suggest_raw_column_mapping,
 )
 from inaes_core.io_universal import read_table_from_path
+from inaes_core.contracts import (
+    NO_LOCATION,
+    NO_SIZE,
+    SAMPLE_TYPE_ENVIRONMENTAL,
+    SAMPLE_TYPE_LABELS,
+    SAMPLE_TYPE_LABORATORY,
+    SAMPLE_TYPES,
+    has_real_values,
+    normalize_sample_type,
+)
+from inaes_core.normalization_types import METHOD_SHORT_LABELS, TYPE_LABELS, methods_present, type_of_method
+from inaes_core.sample_sheet import build_raw_sample_sheet
+from inaes_desktop.input_guard import protect_value_widgets
+from inaes_desktop.plate_dialog import PlateSampleSheetDialog
 from inaes_desktop.long_task import LongTaskWorker
 from inaes_desktop.export_manager import PlotExportConfig, default_export_manager
 from inaes_desktop.session_store import (
@@ -174,9 +199,12 @@ NM_METHOD_EXTRA_NOTE: dict[str, str] = {
 
 RAW_METHOD_FORMULA_HTML: dict[str, str] = {
     "mass_concentration_nm": "<i>n</i><sub>M</sub>(T) = - (1 / <i>V</i>) · ln(1 − FF) · (<i>d</i> / <i>c</i><sub>m</sub>)",
-    "liquid_volume": "<i>K</i>(T) = - (1 / <i>V</i>) · ln(1 − FF)",
-    "mass_extraction_nm": "<i>n</i><sub>M</sub>(T) = -ln(1 − FF) / (30 × 10<sup>-3</sup>) × (Water_volume / Soil_mass) × Dilution.factor",
-    "surface_area_direct": "<i>n</i><sub>s</sub>(T) = -ln(1 − FF) / <i>A</i><sub>droplet</sub>",
+    "liquid_volume": "<i>K</i>(T) = - (1 / <i>V</i>) · ln(1 − FF) · <i>d</i>",
+    "mass_extraction_nm": (
+        "<i>n</i><sub>M</sub>(T) = -ln(1 − FF) / <i>V</i> × (Water_volume / Soil_mass) × Dilution.factor"
+        " &nbsp;(<i>V</i> in mL; Micro-PINGUIN: 30 × 10<sup>-3</sup>)"
+    ),
+    "surface_area_direct": "<i>n</i><sub>s</sub>(T) = -ln(1 − FF) · <i>d</i> / <i>A</i><sub>droplet</sub>",
     "surface_area_bet_from_mass": "<i>n</i><sub>s,BET</sub>(T) = <i>n</i><sub>M</sub>(T) / θ",
     "cell_concentration": "<i>n</i><sub>cell</sub>(T) = - (1 / <i>V</i><sub>drop</sub>) · ln(1 − FF) · (<i>d</i> / <i>c</i><sub>cells</sub>)",
     "fungal_biomass_nm": (
@@ -186,9 +214,9 @@ RAW_METHOD_FORMULA_HTML: dict[str, str] = {
         "<i>N</i><sub>n</sub>(T) = -ln(1 − FF) · <i>d</i> · <i>M</i> / (<i>c</i><sub>m</sub> · <i>V</i><sub>drop</sub> · <i>N</i><sub>A</sub>)"
         " &nbsp;or&nbsp; -ln(1 − FF) · <i>d</i> / (<i>c</i><sub>mol</sub> · <i>V</i><sub>drop</sub> · <i>N</i><sub>A</sub>)"
     ),
-    "air_washoff": "<i>N</i><sub>INP,air</sub>(T) = -ln(1 − FF) · (<i>V</i><sub>wash</sub> / (<i>V</i><sub>drop</sub> · <i>x</i> · <i>V</i><sub>s</sub>))",
-    "air_drop_on": "<i>N</i><sub>INP,air</sub>(T) = -ln(1 − FF) · (<i>A</i><sub>filter</sub> / (α · <i>V</i><sub>s</sub>))",
-    "custom_dose": "<i>n</i><sub>X</sub>(T) = -ln(1 − FF) / <i>X</i>",
+    "air_washoff": "<i>N</i><sub>INP,air</sub>(T) = -ln(1 − FF) · <i>d</i> · (<i>V</i><sub>wash</sub> / (<i>V</i><sub>drop</sub> · <i>x</i> · <i>V</i><sub>s</sub>))",
+    "air_drop_on": "<i>N</i><sub>INP,air</sub>(T) = -ln(1 − FF) · <i>d</i> · (<i>A</i><sub>filter</sub> / (α · <i>V</i><sub>s</sub>))",
+    "custom_dose": "<i>n</i><sub>X</sub>(T) = -ln(1 − FF) · <i>d</i> / <i>X</i>",
 }
 
 RAW_REQUIRED_PARAM_HTML: dict[str, str] = {
@@ -217,7 +245,10 @@ RAW_REQUIRED_PARAM_TEXT_OVERRIDE_HTML: dict[str, str] = {
 }
 
 RUNTIME_PLOTLY_PROFILE = "balanced"
-RUNTIME_BUILTIN_THEME = "inaes_dark"
+RUNTIME_BUILTIN_THEME = "inaes_light"
+# Saved UI settings older than this version predate the light default: they are
+# switched to the light theme once, then the user's own choice is kept.
+UI_THEME_DEFAULT_VERSION = 2
 RUNTIME_LOG_LEVEL = "normal"
 RUNTIME_SAVE_LOG_FILE = False
 RUNTIME_LOG_FILE_PATH = ""
@@ -244,9 +275,9 @@ def _set_runtime_plotly_profile(profile: str) -> None:
 
 def _set_runtime_builtin_theme(theme_key: str) -> None:
     global RUNTIME_BUILTIN_THEME
-    key = str(theme_key or "inaes_dark").strip().lower()
+    key = str(theme_key or "inaes_light").strip().lower()
     if key not in {"inaes_dark", "inaes_light"}:
-        key = "inaes_dark"
+        key = "inaes_light"
     RUNTIME_BUILTIN_THEME = key
 
 
@@ -332,6 +363,14 @@ def _extract_nm_axis_label_from_df(df: pd.DataFrame) -> str | None:
     if lbl or unt:
         return _format_metric_units_label(lbl or "nm", unt)
     return None
+
+
+_SUPERSCRIPT_DIGITS = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def _unicode_units(text: Any) -> str:
+    """'g^-1' -> 'g⁻¹' for plain-text widgets (combo boxes, table cells)."""
+    return re.sub(r"\^\(?(-?\d+)\)?", lambda m: m.group(1).translate(_SUPERSCRIPT_DIGITS), str(text or ""))
 
 
 def _format_math_exponents(text: Any) -> str:
@@ -1312,12 +1351,64 @@ def _compute_metadata_with_nm_serialized(
     *,
     span: float = 0.1,
     min_points: int = 10,
+    custom_temps: list[float] | None = None,
 ) -> tuple[pd.DataFrame, str]:
     # scipy/pandas internals used by metadata_with_nm can segfault when
     # executed concurrently across worker threads on some systems.
     # Serialize these calls for stability.
     with _METADATA_NM_LOCK:
-        return compute_metadata_with_nm(curves_df, metadata_df, span=span, min_points=min_points)
+        return compute_metadata_with_nm(
+            curves_df, metadata_df, span=span, min_points=min_points, custom_temps=custom_temps or None
+        )
+
+
+def _nm_temperature_metrics(temps: list[float] | None) -> list[str]:
+    """Metric names (nM12, nM20_5, ...) for user temperatures, without nM10 / nM15 duplicates."""
+    out: list[str] = []
+    for t in temps or []:
+        name = nm_metric_name_for_temp(float(t))
+        if name not in out and name not in ("nM10", "nM15"):
+            out.append(name)
+    return out
+
+
+def _sync_nm_metric_combo(cb: QComboBox, temps: list[float] | None) -> None:
+    """Offer nm(T) metrics of the user temperatures right after nM15 in a response combo."""
+    current = cb.currentText()
+    cb.blockSignals(True)
+    try:
+        for i in reversed(range(cb.count())):
+            if cb.itemData(i) == "nm_temperature_metric":
+                cb.removeItem(i)
+        anchor = cb.findText("nM15")
+        pos = anchor + 1 if anchor >= 0 else 0
+        for name in _nm_temperature_metrics(temps):
+            if cb.findText(name) >= 0:
+                continue
+            cb.insertItem(pos, name, "nm_temperature_metric")
+            pos += 1
+        idx = cb.findText(current)
+        if idx >= 0:
+            cb.setCurrentIndex(idx)
+    finally:
+        cb.blockSignals(False)
+
+
+def _compute_nm_at_temps_payload(
+    *,
+    curves_df: pd.DataFrame,
+    temps: list[float],
+    progress_callback: Any | None = None,
+    cancel_requested: Any | None = None,
+) -> dict[str, Any]:
+    progress = progress_callback or (lambda _pct, _msg: None)
+    is_cancelled = cancel_requested or (lambda: False)
+    progress(5, "Fitting LOESS per sample and size...")
+    table, metrics, status = compute_nm_at_temperatures(curves_df, temps, span=0.1, min_points=10)
+    if bool(is_cancelled()):
+        raise RuntimeError("nm at temperatures cancelled by user.")
+    progress(95, "Finalizing...")
+    return {"table": table, "metrics": list(metrics), "temps": list(temps), "status": str(status)}
 
 
 def _compute_boxplot_payload(
@@ -1325,6 +1416,7 @@ def _compute_boxplot_payload(
     curves_df: pd.DataFrame,
     metadata_df: pd.DataFrame,
     cfg_dict: dict[str, Any],
+    custom_temps: list[float] | None = None,
     progress_callback: Any | None = None,
     cancel_requested: Any | None = None,
 ) -> dict[str, Any]:
@@ -1337,7 +1429,9 @@ def _compute_boxplot_payload(
 
     progress(3, "Computing metadata_with_nm...")
     _check_cancel()
-    nm_df, nm_status = _compute_metadata_with_nm_serialized(curves_df, metadata_df, span=0.1, min_points=10)
+    nm_df, nm_status = _compute_metadata_with_nm_serialized(
+        curves_df, metadata_df, span=0.1, min_points=10, custom_temps=custom_temps
+    )
     _check_cancel()
     progress(52, "Preparing boxplot points...")
     cfg = BoxplotConfig(**cfg_dict)
@@ -1380,10 +1474,17 @@ def _compute_boxplot_options_payload(
     has_sample = "Sample" in meta_df.columns
     nm_status = "group options derived from mapped metadata columns"
     mode = "metadata_columns"
+    curve_sizes: list[str] = []
+    if curves_df is not None and "Size" in curves_df.columns:
+        sz = curves_df["Size"]
+        if "Control" in curves_df.columns:
+            sz = sz[curves_df["Control"].astype(str).str.lower() != "yes"]
+        curve_sizes = sorted({str(v) for v in sz.dropna().astype(str) if str(v).strip()})
     _check_cancel()
     progress(95, "Finalizing...")
     return {
         "groups": list(groups),
+        "curve_sizes": curve_sizes,
         "has_sample": bool(has_sample),
         "nm_status": str(nm_status),
         "mode": mode,
@@ -1395,6 +1496,7 @@ def _compute_correlation_payload(
     curves_df: pd.DataFrame,
     metadata_df: pd.DataFrame,
     cfg_dict: dict[str, Any],
+    custom_temps: list[float] | None = None,
     progress_callback: Any | None = None,
     cancel_requested: Any | None = None,
 ) -> dict[str, Any]:
@@ -1407,7 +1509,9 @@ def _compute_correlation_payload(
 
     progress(3, "Computing metadata_with_nm...")
     _check_cancel()
-    nm_df, nm_status = _compute_metadata_with_nm_serialized(curves_df, metadata_df, span=0.1, min_points=10)
+    nm_df, nm_status = _compute_metadata_with_nm_serialized(
+        curves_df, metadata_df, span=0.1, min_points=10, custom_temps=custom_temps
+    )
     _check_cancel()
     progress(52, "Preparing correlation frame...")
     cfg = CorrelationConfig(**cfg_dict)
@@ -2273,6 +2377,348 @@ class ChipMultiSelect(QGroupBox):
         self.selectionChanged.emit()
 
 
+
+def _show_optional_filter(widget: QWidget, values: list[Any], placeholder: str) -> None:
+    """Hide a Size / Location selector when no sample has a real value (only
+    NO_SIZE / NO_LOCATION). Its items stay selected, so filtering is unchanged."""
+    vals = list(values or [])
+    widget.setVisible((not vals) or has_real_values(vals, placeholder))
+
+
+_SAMPLE_TYPE_HINTS = {
+    SAMPLE_TYPE_ENVIRONMENTAL: (
+        "Size from the Size column or the sample name (b5, b02, b63); samples without one have no size "
+        "fraction. Location from the Location column. The 'if missing' values fill samples that have none."
+    ),
+    SAMPLE_TYPE_LABORATORY: (
+        "No size fraction and no location: Size and Location filters are hidden. "
+        "Single RAW samples can still be changed in the plate and sample sheet."
+    ),
+}
+
+
+def _add_sample_type_rows(grid: QGridLayout, map_size: QWidget, map_location: QWidget):
+    """'Sample type' selector (Environmental / Laboratory) with the optional
+    Size / Location values used by environmental samples. Rows 0-3 of grid."""
+    cb = QComboBox()
+    for key in SAMPLE_TYPES:
+        cb.addItem(SAMPLE_TYPE_LABELS[key], key)
+    cb.setToolTip(
+        "Environmental: Size (optional) and Location are read from the file.\n"
+        "Laboratory: no Size and no Location."
+    )
+    grid.addWidget(QLabel("Sample type"), 0, 0)
+    grid.addWidget(cb, 0, 1)
+    in_size = QLineEdit("")
+    in_size.setPlaceholderText("optional, e.g. b5")
+    in_size.setToolTip("Size given to environmental samples without one in the file or in their name.")
+    lbl_size = QLabel("Size if missing")
+    grid.addWidget(lbl_size, 1, 0)
+    grid.addWidget(in_size, 1, 1)
+    in_loc = QLineEdit("")
+    in_loc.setPlaceholderText("optional, e.g. site name")
+    in_loc.setToolTip("Location given to environmental samples without one in the file.")
+    lbl_loc = QLabel("Location if missing")
+    grid.addWidget(lbl_loc, 2, 0)
+    grid.addWidget(in_loc, 2, 1)
+    hint = QLabel("")
+    hint.setWordWrap(True)
+    hint.setObjectName("sampleTypeHint")
+    grid.addWidget(hint, 3, 0, 1, 2)
+
+    def _sync(*_args: Any) -> None:
+        env = str(cb.currentData() or SAMPLE_TYPE_ENVIRONMENTAL) == SAMPLE_TYPE_ENVIRONMENTAL
+        for w in (lbl_size, in_size, lbl_loc, in_loc):
+            w.setVisible(env)
+        for w in (map_size, map_location):
+            w.setEnabled(env)
+        hint.setText(_SAMPLE_TYPE_HINTS.get(str(cb.currentData() or ""), ""))
+
+    cb.currentIndexChanged.connect(_sync)
+    _sync()
+    return cb, in_size, in_loc, hint
+
+
+def _restore_sample_type_options(
+    opts: dict[str, Any],
+    cb: QComboBox,
+    in_size: QLineEdit,
+    in_loc: QLineEdit,
+    *,
+    old_defaults: dict[str, str],
+) -> None:
+    """Restore the sample type options; sessions saved before the selector
+    existed are mapped from the old grouping flags (both off -> Laboratory) and
+    lose the old placeholder defaults."""
+    def _flag(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        return str(v if v is not None else "true").strip().lower() not in {"0", "false", "no", "n", "off"}
+
+    stype = normalize_sample_type(opts.get("sample_type"))
+    legacy = stype is None
+    if legacy:
+        size_on = _flag(opts.get("use_size_grouping"))
+        loc_on = _flag(opts.get("use_location_grouping"))
+        stype = SAMPLE_TYPE_LABORATORY if (not size_on and not loc_on) else SAMPLE_TYPE_ENVIRONMENTAL
+    idx = cb.findData(stype)
+    if idx >= 0:
+        cb.setCurrentIndex(idx)
+    size_txt = str(opts.get("manual_size", in_size.text()) or "").strip()
+    loc_txt = str(opts.get("manual_location", in_loc.text()) or "").strip()
+    if legacy:
+        if size_txt == old_defaults.get("manual_size"):
+            size_txt = ""
+        if loc_txt == old_defaults.get("manual_location"):
+            loc_txt = ""
+    in_size.setText(size_txt)
+    in_loc.setText(loc_txt)
+
+
+
+class ElidedLabel(QLabel):
+    """Single-line label: long text is elided on screen and shown in full in the
+    tooltip. text() still returns the full text."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setToolTip(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802 (Qt naming)
+        super().setText(text)
+        self.setToolTip(text)
+
+    def setWordWrap(self, on: bool) -> None:  # noqa: N802 (Qt naming)
+        super().setWordWrap(False)
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802 (Qt naming)
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        flat = " ".join(str(self.text() or "").split())
+        shown = self.fontMetrics().elidedText(flat, Qt.ElideRight, max(0, rect.width()))
+        self.style().drawItemText(
+            painter, rect, int(Qt.AlignLeft | Qt.AlignVCenter), self.palette(), self.isEnabled(), shown, self.foregroundRole()
+        )
+        painter.end()
+
+
+class CollapsibleSection(QFrame):
+    """Card with a clickable header and a body that is closed by default.
+
+    Group boxes placed inside lose their own title (the header shows it) unless
+    keep_titles is set, in which case they become flat sub-groups. The section
+    hides itself when every widget it holds is hidden (for example 'Location
+    shapes' when no sample has a real Location)."""
+
+    def __init__(
+        self,
+        title: str,
+        widgets: list[QWidget],
+        *,
+        expanded: bool = False,
+        keep_titles: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("CollapsibleSection")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 6, 12, 8)
+        lay.setSpacing(4)
+        self.toggle = QToolButton(self)
+        self.toggle.setObjectName("SectionToggle")
+        self.toggle.setText(title)
+        self.toggle.setCheckable(True)
+        self.toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.toggle.setAutoRaise(True)
+        self.toggle.setCursor(Qt.PointingHandCursor)
+        self.toggle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        lay.addWidget(self.toggle)
+        self.body = QWidget(self)
+        self.body.setObjectName("CardBody")
+        body_lay = QVBoxLayout(self.body)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(8)
+        self._items: list[QWidget] = []
+        for w in widgets:
+            if isinstance(w, QGroupBox):
+                if keep_titles:
+                    w.setObjectName("FlatGroup")
+                else:
+                    w.setTitle("")
+                    w.setObjectName("SectionBody")
+            body_lay.addWidget(w)
+            self._items.append(w)
+            w.installEventFilter(self)
+        lay.addWidget(self.body)
+        self.toggle.toggled.connect(self.set_expanded)
+        self.toggle.setChecked(bool(expanded))
+        self.set_expanded(bool(expanded))
+
+    def set_expanded(self, on: bool) -> None:
+        on = bool(on)
+        if self.toggle.isChecked() != on:
+            self.toggle.blockSignals(True)
+            self.toggle.setChecked(on)
+            self.toggle.blockSignals(False)
+        self.body.setVisible(on)
+        self.toggle.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+
+    def is_expanded(self) -> bool:
+        return bool(self.toggle.isChecked())
+
+    def _sync_visibility(self) -> None:
+        # Never show a parentless section: it would open as a top-level window.
+        if self.parentWidget() is None:
+            return
+        self.setVisible(any(not w.isHidden() for w in self._items))
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802 (Qt naming)
+        if event.type() in (QEvent.ShowToParent, QEvent.HideToParent):
+            self._sync_visibility()
+        return False
+
+    def event(self, event: Any) -> bool:
+        if event.type() == QEvent.ParentChange:
+            self._sync_visibility()
+        return super().event(event)
+
+
+def _show_window(dlg: QDialog) -> None:
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+
+
+def _build_run_header(
+    run_row: QLayout,
+    pb: QProgressBar,
+    lbl_status: QLabel,
+    log: QTextEdit,
+    owner: QWidget,
+    log_title: str,
+) -> QVBoxLayout:
+    """Sticky top of an analysis tab: run buttons, then progress, one-line status
+    and a 'Log' button opening the tab log in a separate window."""
+    lay = QVBoxLayout()
+    lay.setSpacing(6)
+    lay.addLayout(run_row)
+    row = QHBoxLayout()
+    row.setSpacing(6)
+    pb.setFixedWidth(110)
+    row.addWidget(pb)
+    row.addWidget(lbl_status, 1)
+    dlg = QDialog(owner)
+    dlg.setWindowTitle(log_title)
+    dlg.setModal(False)
+    dlg.resize(760, 440)
+    dlg_lay = QVBoxLayout(dlg)
+    dlg_lay.addWidget(log)
+    btn = QPushButton("Log")
+    btn.setProperty("chipAction", True)
+    btn.setToolTip("Open the full log of this tab in a separate window.")
+
+    def _open() -> None:
+        _show_window(dlg)
+        sb = log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    btn.clicked.connect(_open)
+    row.addWidget(btn)
+    lay.addLayout(row)
+    owner._log_dialog = dlg
+    owner.btn_log = btn
+    return lay
+
+def _make_advanced_section(title: str) -> tuple[QToolButton, QWidget, QVBoxLayout]:
+    """Collapsible 'Advanced' block (closed by default): toggle button, body, body layout."""
+    btn = QToolButton()
+    btn.setText(title)
+    btn.setCheckable(True)
+    btn.setChecked(False)
+    btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+    btn.setArrowType(Qt.RightArrow)
+    btn.setAutoRaise(True)
+    btn.setObjectName("AdvancedToggle")
+    body = QWidget()
+    body.setObjectName("CardBody")
+    lay = QVBoxLayout(body)
+    lay.setContentsMargins(14, 0, 0, 0)
+    lay.setSpacing(6)
+    body.setVisible(False)
+
+    def _toggle(on: bool) -> None:
+        body.setVisible(bool(on))
+        btn.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+
+    btn.toggled.connect(_toggle)
+    return btn, body, lay
+
+
+class TablePreviewDialog(QDialog):
+    """Non-modal window with the first rows of a table (Data Upload previews)."""
+
+    MAX_ROWS = 200
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Preview")
+        self.setModal(False)
+        self.resize(1000, 560)
+        self.kind = ""
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.lbl_title = QLabel("")
+        self.lbl_title.setProperty("pageTitle", True)
+        top.addWidget(self.lbl_title, 1)
+        self.in_filter = QLineEdit()
+        self.in_filter.setPlaceholderText("Filter rows (text in any cell)")
+        self.in_filter.setClearButtonEnabled(True)
+        self.in_filter.setMinimumWidth(260)
+        top.addWidget(self.in_filter)
+        lay.addLayout(top)
+        self.lbl_info = QLabel("")
+        self.lbl_info.setProperty("caption", True)
+        lay.addWidget(self.lbl_info)
+        self.table = QTableWidget()
+        lay.addWidget(self.table, 1)
+        self.in_filter.textChanged.connect(self._apply_filter)
+
+    def show_table(self, df: pd.DataFrame, title: str, *, kind: str = "", activate: bool = True) -> None:
+        safe = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+        self.kind = kind
+        _render_table(self.table, safe, max_rows=self.MAX_ROWS)
+        n = int(len(safe))
+        shown = min(n, self.MAX_ROWS)
+        self.lbl_title.setText(title)
+        self.setWindowTitle(f"Preview - {title}")
+        if n > shown:
+            self.lbl_info.setText(f"First {shown} of {n} rows, {len(safe.columns)} columns")
+        else:
+            self.lbl_info.setText(f"{n} rows, {len(safe.columns)} columns")
+        self._apply_filter(self.in_filter.text())
+        if activate:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
+    def _apply_filter(self, text: str) -> None:
+        needle = str(text or "").strip().lower()
+        cols = self.table.columnCount()
+        for r in range(self.table.rowCount()):
+            if not needle:
+                self.table.setRowHidden(r, False)
+                continue
+            hit = False
+            for c in range(cols):
+                it = self.table.item(r, c)
+                if it is not None and needle in it.text().lower():
+                    hit = True
+                    break
+            self.table.setRowHidden(r, not hit)
+
+
 class DataUploadTab(QWidget):
     WORKFLOW_OPTIONS: list[tuple[str, str]] = [
         ("Upload analyzed file", "analyzed_upload"),
@@ -2284,6 +2730,9 @@ class DataUploadTab(QWidget):
         super().__init__(parent)
         self.state = state
         self.raw_input: LoadedTable | None = None
+        # Per-sample corrections from the plate / sample sheet (dilution, control),
+        # keyed by the RAW sample name. Reset whenever a new RAW file is loaded.
+        self.raw_sample_overrides: dict[str, dict[str, Any]] = {}
         self.prev_analyzed_input: LoadedTable | None = None
         self.raw_analyzed_df: pd.DataFrame | None = None
         self.raw_merged_df: pd.DataFrame | None = None
@@ -2300,70 +2749,58 @@ class DataUploadTab(QWidget):
         self.state.curves_standardized_changed.connect(self._on_state_curves_changed)
         self.state.metadata_changed.connect(self._on_state_metadata_changed)
         self.state.nm_axis_label_changed.connect(self._on_nm_axis_label_changed)
+        self.state.normalization_types_changed.connect(self._on_normalization_types_changed)
+
+    WORKFLOW_SEGMENT_LABELS: dict[str, str] = {
+        "analyzed_upload": "Analyzed file",
+        "raw_analyze": "RAW to nM",
+        "raw_update_existing": "RAW + update analyzed",
+    }
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
-        _add_page_header(root, "Data Upload and nM", "Load curves and metadata, map columns, and choose the nM normalization")
+        _add_page_header(
+            root,
+            "Data Upload and nM",
+            "Load your data, check columns, samples and normalization, then use it in all tabs",
+        )
 
-        splitter = QSplitter(Qt.Horizontal)
-        root.addWidget(splitter, stretch=1)
-
-        left_panel = QWidget()
-        left = QVBoxLayout(left_panel)
-        left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(10)
-
-        mode_box = QGroupBox("Workflow Mode")
-        mode_lay = QFormLayout(mode_box)
-        mode_lay.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        mode_lay.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        # ---- Workflow mode: segmented buttons. The hidden combo keeps the value
+        # (mode logic, session state and tests read cb_workflow_mode).
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(10)
         self.cb_workflow_mode = QComboBox()
-        self.cb_workflow_mode.setMinimumWidth(320)
         for lbl, val in self.WORKFLOW_OPTIONS:
             self.cb_workflow_mode.addItem(lbl, val)
+        self.cb_workflow_mode.setVisible(False)
+        seg = QFrame()
+        seg.setObjectName("SegmentedBar")
+        seg_lay = QHBoxLayout(seg)
+        seg_lay.setContentsMargins(0, 0, 0, 0)
+        seg_lay.setSpacing(0)
+        self._mode_buttons = QButtonGroup(self)
+        self._mode_buttons.setExclusive(True)
+        n_modes = len(self.WORKFLOW_OPTIONS)
+        for i, (full_lbl, val) in enumerate(self.WORKFLOW_OPTIONS):
+            b = QPushButton(self.WORKFLOW_SEGMENT_LABELS.get(val, full_lbl))
+            b.setCheckable(True)
+            b.setProperty("segment", "first" if i == 0 else ("last" if i == n_modes - 1 else "middle"))
+            b.setToolTip(full_lbl)
+            self._mode_buttons.addButton(b, i)
+            seg_lay.addWidget(b)
+        self._mode_buttons.idClicked.connect(self.cb_workflow_mode.setCurrentIndex)
+        self.cb_workflow_mode.currentIndexChanged.connect(self._sync_mode_buttons)
         self.cb_workflow_mode.currentIndexChanged.connect(self._on_workflow_mode_changed)
-        mode_lay.addRow("Mode", self.cb_workflow_mode)
+        mode_row.addWidget(seg, 0, Qt.AlignVCenter)
         self.lbl_workflow_hint = QLabel("")
         self.lbl_workflow_hint.setWordWrap(True)
-        self.lbl_workflow_hint.setMinimumHeight(46)
+        self.lbl_workflow_hint.setProperty("caption", True)
         self.lbl_workflow_hint.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        mode_lay.addRow("Hint", self.lbl_workflow_hint)
-        left.addWidget(mode_box)
-
-        box = QGroupBox("Data Upload")
-        self.upload_box = box
-        box_layout = QVBoxLayout(box)
-
-        self.btn_curves = QPushButton("Load curves file")
-        self.btn_curves.clicked.connect(self._load_curves)
-        box_layout.addWidget(self.btn_curves)
-
-        self.lbl_curves = QLabel("Curves: not loaded")
-        self.lbl_curves.setWordWrap(True)
-        box_layout.addWidget(self.lbl_curves)
-
-        self.btn_metadata = QPushButton("Load metadata file")
-        self.btn_metadata.clicked.connect(self._load_metadata)
-        box_layout.addWidget(self.btn_metadata)
-
-        self.lbl_metadata = QLabel("Metadata: not loaded")
-        self.lbl_metadata.setWordWrap(True)
-        box_layout.addWidget(self.lbl_metadata)
-
-        self.lbl_active_source = QLabel("Active curves source for panels: none")
-        self.lbl_active_source.setWordWrap(True)
-        box_layout.addWidget(self.lbl_active_source)
-
-        left.addWidget(box)
-
-        std_box = QGroupBox("Curves Standardization (Legacy Parity)")
-        self.std_box = std_box
-        std_layout = QVBoxLayout(std_box)
-        form = QFormLayout()
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        mode_row.addWidget(self.lbl_workflow_hint, 1)
+        mode_row.addWidget(self.cb_workflow_mode)
+        root.addLayout(mode_row)
 
         def _map_label_with_help(text: str, tooltip: str) -> QWidget:
             row = QWidget()
@@ -2392,6 +2829,140 @@ class DataUploadTab(QWidget):
             lay.addStretch(1)
             return row
 
+        def _section_label(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setProperty("sectionLabel", True)
+            return lbl
+
+        def _new_form() -> QFormLayout:
+            f = QFormLayout()
+            f.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            f.setRowWrapPolicy(QFormLayout.WrapLongRows)
+            return f
+
+        def _vbox_widget() -> tuple[QWidget, QVBoxLayout]:
+            w = QWidget()
+            w.setObjectName("CardBody")
+            lay = QVBoxLayout(w)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(6)
+            return w, lay
+
+        def _file_row(load_btn: QPushButton, preview_kind: str) -> QHBoxLayout:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(load_btn, 1)
+            pv = QPushButton("Preview")
+            pv.setProperty("chipAction", True)
+            pv.setToolTip("Open this table in a separate window.")
+            pv.clicked.connect(lambda _=False, k=preview_kind: self._show_preview_of(k))
+            row.addWidget(pv)
+            return row
+
+        # ---- Three step cards across the full width.
+        cards_host = QWidget()
+        cards = QHBoxLayout(cards_host)
+        cards.setContentsMargins(0, 0, 0, 0)
+        cards.setSpacing(10)
+        files_card = QGroupBox("1 · Files")
+        files_lay = QVBoxLayout(files_card)
+        files_lay.setSpacing(6)
+        cols_card = QGroupBox("2 · Columns and samples")
+        cols_lay = QVBoxLayout(cols_card)
+        cols_lay.setSpacing(6)
+        norm_card = QGroupBox("3 · Normalization and units")
+        norm_lay = QVBoxLayout(norm_card)
+        norm_lay.setSpacing(6)
+        for card in (files_card, cols_card, norm_card):
+            card.setMinimumWidth(380)
+            cards.addWidget(card, 1)
+        self.upload_box = files_card
+
+        # ======== Card 1: files ========
+        # Analyzed file (analyzed mode)
+        self.files_analyzed, fa = _vbox_widget()
+        self.btn_curves = QPushButton("Load analyzed file")
+        self.btn_curves.clicked.connect(self._load_curves)
+        fa.addLayout(_file_row(self.btn_curves, "curves"))
+        self.lbl_curves = QLabel("Curves: not loaded")
+        self.lbl_curves.setWordWrap(True)
+        fa.addWidget(self.lbl_curves)
+        files_lay.addWidget(self.files_analyzed)
+
+        # RAW file + plate (RAW modes)
+        self.files_raw, fr = _vbox_widget()
+        self.btn_raw_load = QPushButton("Load RAW file")
+        self.btn_raw_load.clicked.connect(self._load_raw_input)
+        fr.addLayout(_file_row(self.btn_raw_load, "raw"))
+        self.lbl_raw_file = QLabel("RAW input: not loaded")
+        self.lbl_raw_file.setWordWrap(True)
+        fr.addWidget(self.lbl_raw_file)
+        self.btn_raw_sheet = QPushButton("Plate and sample sheet...")
+        self.btn_raw_sheet.setToolTip(
+            "Show the plate layout and check or correct each sample's dilution factor and control flag."
+        )
+        self.btn_raw_sheet.clicked.connect(self._open_raw_sample_sheet)
+        fr.addWidget(self.btn_raw_sheet)
+        self.lbl_raw_sheet = QLabel("Sample sheet: no corrections")
+        self.lbl_raw_sheet.setWordWrap(True)
+        fr.addWidget(self.lbl_raw_sheet)
+        files_lay.addWidget(self.files_raw)
+
+        # Previous analyzed file (RAW + update mode)
+        self.files_prev, fp = _vbox_widget()
+        self.btn_prev_analyzed_load = QPushButton("Load previous analyzed file")
+        self.btn_prev_analyzed_load.clicked.connect(self._load_previous_analyzed_input)
+        fp.addLayout(_file_row(self.btn_prev_analyzed_load, "previous"))
+        self.lbl_prev_analyzed_file = QLabel("Previous analyzed: not loaded")
+        self.lbl_prev_analyzed_file.setWordWrap(True)
+        fp.addWidget(self.lbl_prev_analyzed_file)
+        files_lay.addWidget(self.files_prev)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Plain)
+        sep.setObjectName("CardSeparator")
+        files_lay.addWidget(sep)
+
+        # Metadata (all modes)
+        self.meta_box, meta_lay = _vbox_widget()
+        meta_lay.addWidget(_section_label("Metadata (optional)"))
+        self.btn_metadata = QPushButton("Load metadata file")
+        self.btn_metadata.clicked.connect(self._load_metadata)
+        meta_lay.addLayout(_file_row(self.btn_metadata, "metadata"))
+        self.lbl_metadata = QLabel("Metadata: not loaded")
+        self.lbl_metadata.setWordWrap(True)
+        meta_lay.addWidget(self.lbl_metadata)
+        meta_form = _new_form()
+        self.cb_meta_sample = QComboBox()
+        self.cb_meta_sample.setMinimumWidth(200)
+        self.cb_meta_sample.setMinimumContentsLength(16)
+        self.cb_meta_sample.currentTextChanged.connect(self._mark_metadata_mapping_dirty)
+        meta_form.addRow("Sample column", self.cb_meta_sample)
+        meta_lay.addLayout(meta_form)
+        self.meta_cols_box = MultiSelectBox("Metadata columns to keep")
+        self.meta_cols_box.setObjectName("FlatGroup")
+        self.meta_cols_box.list.setMinimumWidth(200)
+        self.meta_cols_box.list.setMaximumHeight(170)
+        self.meta_cols_box.list.itemSelectionChanged.connect(self._mark_metadata_mapping_dirty)
+        meta_lay.addWidget(self.meta_cols_box)
+        meta_btns = QHBoxLayout()
+        self.btn_meta_auto = QPushButton("Auto-map metadata")
+        self.btn_meta_auto.clicked.connect(self._auto_fill_metadata_mapping)
+        meta_btns.addWidget(self.btn_meta_auto)
+        self.btn_meta_apply = QPushButton("Apply metadata mapping")
+        self.btn_meta_apply.clicked.connect(self._apply_metadata_mapping)
+        meta_btns.addWidget(self.btn_meta_apply)
+        meta_lay.addLayout(meta_btns)
+        self.lbl_meta_map_status = QLabel("Metadata mapping: waiting")
+        self.lbl_meta_map_status.setWordWrap(True)
+        meta_lay.addWidget(self.lbl_meta_map_status)
+        files_lay.addWidget(self.meta_box)
+        files_lay.addStretch(1)
+
+        # ======== Card 2: columns and samples ========
+        # --- analyzed file mapping
+        self.std_box, std_layout = _vbox_widget()
         self.map_sample = QComboBox()
         self.map_size = QComboBox()
         self.map_location = QComboBox()
@@ -2410,64 +2981,55 @@ class DataUploadTab(QWidget):
             self.map_dilution,
             self.map_ff,
         ):
-            fld.setMinimumWidth(240)
+            fld.setMinimumWidth(200)
             fld.addItem("Auto / infer", "")
 
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        (
+            self.cb_sample_type,
+            self.in_manual_size,
+            self.in_manual_location,
+            self.lbl_sample_type_hint,
+        ) = _add_sample_type_rows(grid, self.map_size, self.map_location)
+        std_layout.addLayout(grid)
+
+        std_layout.addWidget(_section_label("Columns in your file"))
+        form = _new_form()
         form.addRow(
             _map_label_with_help(
-                "Map Sample",
+                "Sample",
                 "Sample identifier column used to group rows into curves and to match metadata.",
             ),
             self.map_sample,
         )
         form.addRow(
             _map_label_with_help(
-                "Map Size",
-                "Particle-size grouping column. If missing, fallback/auto-inference is used.",
-            ),
-            self.map_size,
-        )
-        form.addRow(
-            _map_label_with_help(
-                "Map Location",
-                "Location grouping column used in FC/FF/Correlation comparisons.",
-            ),
-            self.map_location,
-        )
-        form.addRow(
-            _map_label_with_help(
-                "Map Freezing.temperature",
+                "Freezing.temperature",
                 "Temperature column (°C), used as X-axis for freezing curves and frozen fraction plots.",
             ),
             self.map_temp,
         )
         form.addRow(
             _map_label_with_help(
-                "Map nm",
+                "nm",
                 "nM concentration column used for FC/Kneepoint/Boxplots/Correlations.",
             ),
             self.map_nm,
         )
         form.addRow(
             _map_label_with_help(
-                "Map Control",
-                "Control flag column (Yes/No). If missing, control can be inferred from keywords.",
+                "Size",
+                "Particle-size grouping column. If missing, fallback/auto-inference is used.",
             ),
-            self.map_control,
+            self.map_size,
         )
         form.addRow(
             _map_label_with_help(
-                "Map Dilution.factor",
-                "Dilution column (e.g., 1, 10, 100...). If missing, trailing dilution can be parsed from Sample.",
+                "Location",
+                "Location grouping column used in FC/FF/Correlation comparisons.",
             ),
-            self.map_dilution,
-        )
-        form.addRow(
-            _map_label_with_help(
-                "Map FF",
-                "Frozen fraction column in [0,1], used by Frozen Fraction panel and RAW/Vali logic.",
-            ),
-            self.map_ff,
+            self.map_location,
         )
         std_layout.addLayout(form)
 
@@ -2480,84 +3042,48 @@ class DataUploadTab(QWidget):
         map_actions.addWidget(self.btn_clear_map)
         std_layout.addLayout(map_actions)
 
-        grid = QGridLayout()
-        self.chk_size_grouping = QCheckBox("Use size grouping")
-        self.chk_size_grouping.setChecked(True)
-        grid.addWidget(self.chk_size_grouping, 0, 0)
-        self.in_manual_size = QLineEdit("b_5_m")
-        grid.addWidget(QLabel("Manual size fallback"), 1, 0)
-        grid.addWidget(self.in_manual_size, 1, 1)
-
-        self.chk_location_grouping = QCheckBox("Use location grouping")
-        self.chk_location_grouping.setChecked(True)
-        grid.addWidget(self.chk_location_grouping, 2, 0)
-        self.in_manual_location = QLineEdit("(unknown)")
-        grid.addWidget(QLabel("Manual location fallback"), 3, 0)
-        grid.addWidget(self.in_manual_location, 3, 1)
-
+        self.btn_adv_csv, adv_csv, adv_csv_lay = _make_advanced_section(
+            "Advanced: control, dilution, FF, auto-detect"
+        )
+        adv_form = _new_form()
+        adv_form.addRow(
+            _map_label_with_help(
+                "Control",
+                "Control flag column (Yes/No). If missing, control can be inferred from keywords.",
+            ),
+            self.map_control,
+        )
+        adv_form.addRow(
+            _map_label_with_help(
+                "Dilution.factor",
+                "Dilution column (e.g., 1, 10, 100...). If missing, trailing dilution can be parsed from Sample.",
+            ),
+            self.map_dilution,
+        )
+        adv_form.addRow(
+            _map_label_with_help(
+                "FF",
+                "Frozen fraction column in [0,1], used by Frozen Fraction panel and RAW/Vali logic.",
+            ),
+            self.map_ff,
+        )
+        adv_csv_lay.addLayout(adv_form)
         self.chk_auto_dil = QCheckBox("Auto-detect dilution from Sample")
         self.chk_auto_dil.setChecked(True)
-        grid.addWidget(self.chk_auto_dil, 4, 0, 1, 2)
-
+        adv_csv_lay.addWidget(self.chk_auto_dil)
         self.chk_auto_ctrl = QCheckBox("Auto-detect control from keywords")
         self.chk_auto_ctrl.setChecked(True)
-        grid.addWidget(self.chk_auto_ctrl, 5, 0, 1, 2)
-
+        adv_csv_lay.addWidget(self.chk_auto_ctrl)
+        kw_form = _new_form()
         self.in_control_keywords = QLineEdit("MilliQ,milli-q,blank,control,ctrl,mq")
-        grid.addWidget(QLabel("Control keywords"), 6, 0)
-        grid.addWidget(self.in_control_keywords, 6, 1)
+        kw_form.addRow("Control keywords", self.in_control_keywords)
+        adv_csv_lay.addLayout(kw_form)
+        std_layout.addWidget(self.btn_adv_csv)
+        std_layout.addWidget(adv_csv)
+        cols_lay.addWidget(self.std_box)
 
-        std_layout.addLayout(grid)
-
-        std_actions = QHBoxLayout()
-        self.btn_standardize = QPushButton("Standardize curves (legacy parity)")
-        self.btn_standardize.clicked.connect(self._standardize_curves)
-        std_actions.addWidget(self.btn_standardize)
-        self.btn_std_cancel = QPushButton("Cancel")
-        self.btn_std_cancel.setEnabled(False)
-        self.btn_std_cancel.clicked.connect(self._cancel_standardize)
-        std_actions.addWidget(self.btn_std_cancel)
-        std_layout.addLayout(std_actions)
-
-        self.pb_standardize = QProgressBar()
-        self.pb_standardize.setRange(0, 100)
-        self.pb_standardize.setValue(0)
-        std_layout.addWidget(self.pb_standardize)
-
-        self.btn_reset_session = QPushButton("Reset loaded data")
-        self.btn_reset_session.clicked.connect(self._reset_session)
-        std_layout.addWidget(self.btn_reset_session)
-
-        self.lbl_standardized = QLabel("Standardized curves: not generated")
-        self.lbl_standardized.setWordWrap(True)
-        std_layout.addWidget(self.lbl_standardized)
-
-        left.addWidget(std_box)
-
-        raw_box = QGroupBox("RAW Workflow (analyze + merge)")
-        self.raw_box = raw_box
-        raw_lay = QVBoxLayout(raw_box)
-
-        raw_files_lay = QGridLayout()
-        raw_files_lay.setColumnStretch(0, 1)
-        raw_files_lay.setColumnStretch(1, 1)
-        self.btn_raw_load = QPushButton("Load RAW file")
-        self.btn_raw_load.clicked.connect(self._load_raw_input)
-        raw_files_lay.addWidget(self.btn_raw_load, 0, 0, 1, 2)
-        self.lbl_raw_file = QLabel("RAW input: not loaded")
-        self.lbl_raw_file.setWordWrap(True)
-        raw_files_lay.addWidget(self.lbl_raw_file, 1, 0, 1, 2)
-        self.btn_prev_analyzed_load = QPushButton("Load previous analyzed file")
-        self.btn_prev_analyzed_load.clicked.connect(self._load_previous_analyzed_input)
-        raw_files_lay.addWidget(self.btn_prev_analyzed_load, 2, 0, 1, 2)
-        self.lbl_prev_analyzed_file = QLabel("Previous analyzed: not loaded")
-        self.lbl_prev_analyzed_file.setWordWrap(True)
-        raw_files_lay.addWidget(self.lbl_prev_analyzed_file, 3, 0, 1, 2)
-        raw_lay.addLayout(raw_files_lay)
-
-        raw_map_form = QFormLayout()
-        raw_map_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        raw_map_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        # --- RAW mapping
+        self.raw_map_box, raw_lay = _vbox_widget()
         self.raw_map_sample = QLineEdit()
         self.raw_map_temp = QLineEdit()
         self.raw_map_ff = QLineEdit()
@@ -2574,14 +3100,25 @@ class DataUploadTab(QWidget):
             self.raw_map_control,
             self.raw_map_dilution,
         ):
-            fld.setMinimumWidth(240)
-        raw_map_form.addRow("Map Sample.name (RAW Content)", self.raw_map_sample)
-        raw_map_form.addRow("Map Freezing.temperature", self.raw_map_temp)
-        raw_map_form.addRow("Map FF", self.raw_map_ff)
-        raw_map_form.addRow("Map Size (optional)", self.raw_map_size)
-        raw_map_form.addRow("Map Location (optional)", self.raw_map_location)
-        raw_map_form.addRow("Map Control (optional)", self.raw_map_control)
-        raw_map_form.addRow("Map Dilution.factor (optional)", self.raw_map_dilution)
+            fld.setMinimumWidth(200)
+
+        raw_opts_grid = QGridLayout()
+        raw_opts_grid.setColumnStretch(1, 1)
+        (
+            self.cb_raw_sample_type,
+            self.in_raw_manual_size,
+            self.in_raw_manual_location,
+            self.lbl_raw_sample_type_hint,
+        ) = _add_sample_type_rows(raw_opts_grid, self.raw_map_size, self.raw_map_location)
+        raw_lay.addLayout(raw_opts_grid)
+
+        raw_lay.addWidget(_section_label("Columns in the RAW file"))
+        raw_map_form = _new_form()
+        raw_map_form.addRow("Sample.name (RAW Content)", self.raw_map_sample)
+        raw_map_form.addRow("Freezing.temperature", self.raw_map_temp)
+        raw_map_form.addRow("FF", self.raw_map_ff)
+        raw_map_form.addRow("Size (optional)", self.raw_map_size)
+        raw_map_form.addRow("Location (optional)", self.raw_map_location)
         raw_lay.addLayout(raw_map_form)
 
         raw_map_btns = QHBoxLayout()
@@ -2593,42 +3130,32 @@ class DataUploadTab(QWidget):
         raw_map_btns.addWidget(self.btn_raw_clear_map)
         raw_lay.addLayout(raw_map_btns)
 
-        raw_opts_grid = QGridLayout()
-        self.chk_raw_use_size = QCheckBox("Use size grouping")
-        self.chk_raw_use_size.setChecked(True)
-        raw_opts_grid.addWidget(self.chk_raw_use_size, 0, 0)
-        self.in_raw_size_single = QLineEdit("NoSizeGroup")
-        raw_opts_grid.addWidget(QLabel("Size single-group label"), 1, 0)
-        raw_opts_grid.addWidget(self.in_raw_size_single, 1, 1)
-        self.in_raw_manual_size = QLineEdit("")
-        raw_opts_grid.addWidget(QLabel("Manual Size fallback"), 2, 0)
-        raw_opts_grid.addWidget(self.in_raw_manual_size, 2, 1)
-
-        self.chk_raw_use_location = QCheckBox("Use location grouping")
-        self.chk_raw_use_location.setChecked(True)
-        raw_opts_grid.addWidget(self.chk_raw_use_location, 3, 0)
-        self.in_raw_location_single = QLineEdit("(single_location)")
-        raw_opts_grid.addWidget(QLabel("Location single-group label"), 4, 0)
-        raw_opts_grid.addWidget(self.in_raw_location_single, 4, 1)
-        self.in_raw_manual_location = QLineEdit("")
-        raw_opts_grid.addWidget(QLabel("Manual Location fallback"), 5, 0)
-        raw_opts_grid.addWidget(self.in_raw_manual_location, 5, 1)
-
+        self.btn_adv_raw, adv_raw, adv_raw_lay = _make_advanced_section(
+            "Advanced: control, dilution, auto-detect"
+        )
+        adv_raw_form = _new_form()
+        adv_raw_form.addRow("Control (optional)", self.raw_map_control)
+        adv_raw_form.addRow("Dilution.factor (optional)", self.raw_map_dilution)
+        adv_raw_lay.addLayout(adv_raw_form)
         self.chk_raw_auto_dil = QCheckBox("Auto-detect trailing dilution from Sample.name")
         self.chk_raw_auto_dil.setChecked(True)
-        raw_opts_grid.addWidget(self.chk_raw_auto_dil, 6, 0, 1, 2)
+        adv_raw_lay.addWidget(self.chk_raw_auto_dil)
         self.chk_raw_auto_ctrl = QCheckBox("Auto-detect control from keywords")
         self.chk_raw_auto_ctrl.setChecked(True)
-        raw_opts_grid.addWidget(self.chk_raw_auto_ctrl, 7, 0, 1, 2)
+        adv_raw_lay.addWidget(self.chk_raw_auto_ctrl)
+        raw_kw_form = _new_form()
         self.in_raw_control_keywords = QLineEdit("MilliQ,milli-q,blank,control,ctrl,mq")
-        raw_opts_grid.addWidget(QLabel("Control keywords"), 8, 0)
-        raw_opts_grid.addWidget(self.in_raw_control_keywords, 8, 1)
-        raw_lay.addLayout(raw_opts_grid)
+        raw_kw_form.addRow("Control keywords", self.in_raw_control_keywords)
+        adv_raw_lay.addLayout(raw_kw_form)
+        raw_lay.addWidget(self.btn_adv_raw)
+        raw_lay.addWidget(adv_raw)
+        cols_lay.addWidget(self.raw_map_box)
+        cols_lay.addStretch(1)
 
-        raw_method_box = QGroupBox("RAW normalization settings")
-        self.raw_method_form = QFormLayout(raw_method_box)
-        self.raw_method_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        self.raw_method_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        # ======== Card 3: normalization and units ========
+        self.raw_box, raw_norm_lay = _vbox_widget()
+        raw_norm_lay.addWidget(_section_label("RAW normalization"))
+        self.raw_method_form = _new_form()
         self.cb_raw_platform = QComboBox()
         self.cb_raw_platform.addItem("Micro-PINGUIN defaults", "micro_pinguin")
         self.cb_raw_platform.addItem("Custom setup", "custom")
@@ -2790,115 +3317,12 @@ class DataUploadTab(QWidget):
         )
         self.lbl_raw_platform_note.setWordWrap(True)
         self.raw_method_form.addRow("Platform note", self.lbl_raw_platform_note)
-        raw_lay.addWidget(raw_method_box)
+        raw_norm_lay.addLayout(self.raw_method_form)
+        norm_lay.addWidget(self.raw_box)
 
-        raw_actions_top = QGridLayout()
-        self.btn_raw_analyze = QPushButton("Analyze RAW (Vali)")
-        self.btn_raw_analyze.clicked.connect(self._analyze_raw)
-        raw_actions_top.addWidget(self.btn_raw_analyze, 0, 0)
-        self.btn_raw_cancel = QPushButton("Cancel")
-        self.btn_raw_cancel.setEnabled(False)
-        self.btn_raw_cancel.clicked.connect(self._cancel_raw_analyze)
-        raw_actions_top.addWidget(self.btn_raw_cancel, 0, 1)
-        self.btn_raw_use = QPushButton("Use analyzed file")
-        self.btn_raw_use.clicked.connect(self._use_raw_analyzed_as_active_curves)
-        self.btn_raw_use.setEnabled(False)
-        raw_actions_top.addWidget(self.btn_raw_use, 1, 0)
-        self.btn_raw_save = QPushButton("Save analyzed CSV")
-        self.btn_raw_save.clicked.connect(self._save_raw_analyzed_csv)
-        self.btn_raw_save.setEnabled(False)
-        raw_actions_top.addWidget(self.btn_raw_save, 1, 1)
-        raw_lay.addLayout(raw_actions_top)
-        self.pb_raw_analyze = QProgressBar()
-        self.pb_raw_analyze.setRange(0, 100)
-        self.pb_raw_analyze.setValue(0)
-        raw_lay.addWidget(self.pb_raw_analyze)
-
-        merge_map_group = QGroupBox("Merge mapping (RAW -> previous analyzed schema)")
-        self.merge_map_group = merge_map_group
-        merge_map_form = QFormLayout(merge_map_group)
-        merge_map_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        merge_map_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        self.merge_map_boxes: dict[str, QComboBox] = {}
-        for src in RAW_ANALYZED_MERGE_FIELDS:
-            cb = QComboBox()
-            cb.addItem("Auto", "")
-            cb.addItem("Do not import", MERGE_MAPPING_SKIP)
-            cb.setMinimumWidth(240)
-            merge_map_form.addRow(src, cb)
-            self.merge_map_boxes[src] = cb
-        raw_lay.addWidget(merge_map_group)
-
-        raw_actions_bottom = QGridLayout()
-        self.btn_merge_auto_map = QPushButton("Auto-map merge targets")
-        self.btn_merge_auto_map.clicked.connect(self._auto_fill_merge_mapping)
-        self.btn_merge_auto_map.setEnabled(False)
-        raw_actions_bottom.addWidget(self.btn_merge_auto_map, 0, 0)
-        self.btn_raw_merge = QPushButton("Merge into previous analyzed")
-        self.btn_raw_merge.clicked.connect(self._merge_raw_into_previous)
-        self.btn_raw_merge.setEnabled(False)
-        raw_actions_bottom.addWidget(self.btn_raw_merge, 0, 1)
-        self.btn_raw_merged_use = QPushButton("Use merged file")
-        self.btn_raw_merged_use.clicked.connect(self._use_raw_merged_as_active_curves)
-        self.btn_raw_merged_use.setEnabled(False)
-        raw_actions_bottom.addWidget(self.btn_raw_merged_use, 1, 0)
-        self.btn_raw_merged_save = QPushButton("Save merged CSV")
-        self.btn_raw_merged_save.clicked.connect(self._save_raw_merged_csv)
-        self.btn_raw_merged_save.setEnabled(False)
-        raw_actions_bottom.addWidget(self.btn_raw_merged_save, 1, 1)
-        self.btn_raw_merge_cancel = QPushButton("Cancel merge")
-        self.btn_raw_merge_cancel.clicked.connect(self._cancel_raw_merge)
-        self.btn_raw_merge_cancel.setEnabled(False)
-        raw_actions_bottom.addWidget(self.btn_raw_merge_cancel, 2, 0, 1, 2)
-        raw_lay.addLayout(raw_actions_bottom)
-        self.pb_raw_merge = QProgressBar()
-        self.pb_raw_merge.setRange(0, 100)
-        self.pb_raw_merge.setValue(0)
-        raw_lay.addWidget(self.pb_raw_merge)
-
-        self.lbl_raw_status = QLabel("RAW status: waiting")
-        self.lbl_raw_status.setWordWrap(True)
-        raw_lay.addWidget(self.lbl_raw_status)
-        self.lbl_merge_status = QLabel("Merge status: waiting")
-        self.lbl_merge_status.setWordWrap(True)
-        raw_lay.addWidget(self.lbl_merge_status)
-
-        left.addWidget(raw_box)
-
-        meta_box = QGroupBox("Metadata Mapping")
-        self.meta_box = meta_box
-        meta_lay = QVBoxLayout(meta_box)
-        meta_form = QFormLayout()
-        meta_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        meta_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        self.cb_meta_sample = QComboBox()
-        self.cb_meta_sample.setMinimumWidth(240)
-        self.cb_meta_sample.setMinimumContentsLength(24)
-        self.cb_meta_sample.currentTextChanged.connect(self._mark_metadata_mapping_dirty)
-        meta_form.addRow("Metadata Sample column", self.cb_meta_sample)
-        meta_lay.addLayout(meta_form)
-
-        self.meta_cols_box = MultiSelectBox("Metadata columns to keep")
-        self.meta_cols_box.list.itemSelectionChanged.connect(self._mark_metadata_mapping_dirty)
-        meta_lay.addWidget(self.meta_cols_box)
-
-        meta_btns = QHBoxLayout()
-        self.btn_meta_auto = QPushButton("Auto-map metadata")
-        self.btn_meta_auto.clicked.connect(self._auto_fill_metadata_mapping)
-        meta_btns.addWidget(self.btn_meta_auto)
-        self.btn_meta_apply = QPushButton("Apply metadata mapping")
-        self.btn_meta_apply.clicked.connect(self._apply_metadata_mapping)
-        meta_btns.addWidget(self.btn_meta_apply)
-        meta_lay.addLayout(meta_btns)
-
-        self.lbl_meta_map_status = QLabel("Metadata mapping: waiting")
-        self.lbl_meta_map_status.setWordWrap(True)
-        meta_lay.addWidget(self.lbl_meta_map_status)
-        left.addWidget(meta_box)
-
-        nm_box = QGroupBox("nM Equation / Axis Units")
-        self.nm_box = nm_box
-        nm_lay = QVBoxLayout(nm_box)
+        self.nm_box, nm_lay = _vbox_widget()
+        self.lbl_nm_box_title = _section_label("nM equation and Y-axis units (all tabs)")
+        nm_lay.addWidget(self.lbl_nm_box_title)
         self.cb_nm_method = QComboBox()
         nm_options = [
             ("Auto (infer from analyzed file metadata if available)", "auto"),
@@ -2916,6 +3340,7 @@ class DataUploadTab(QWidget):
         ]
         for lbl, val in nm_options:
             self.cb_nm_method.addItem(lbl, val)
+        self.cb_nm_method.setMinimumWidth(200)
         self.cb_nm_method.currentIndexChanged.connect(self._apply_nm_method_selection)
         nm_lay.addWidget(self.cb_nm_method)
 
@@ -2930,41 +3355,269 @@ class DataUploadTab(QWidget):
         self.btn_nm_method_ref = QPushButton("Open equation reference")
         self.btn_nm_method_ref.clicked.connect(self._open_nm_method_reference)
         nm_lay.addWidget(self.btn_nm_method_ref)
-        left.addWidget(nm_box)
+        norm_lay.addWidget(self.nm_box)
+        norm_lay.addStretch(1)
 
-        info_box = QGroupBox("Ingestion Log")
-        info_layout = QVBoxLayout(info_box)
+        cards_scroll = _wrap_scroll(cards_host, horizontal=True)
+        root.addWidget(cards_scroll, stretch=1)
+
+        # ======== 4 · Run ========
+        run_box = QGroupBox("4 · Run")
+        self.run_box = run_box
+        run_lay = QVBoxLayout(run_box)
+        run_lay.setSpacing(6)
+
+        def _run_row() -> tuple[QWidget, QHBoxLayout]:
+            w = QWidget()
+            w.setObjectName("CardBody")
+            lay = QHBoxLayout(w)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(6)
+            return w, lay
+
+        def _run_progress() -> QProgressBar:
+            pb = QProgressBar()
+            pb.setRange(0, 100)
+            pb.setValue(0)
+            pb.setFixedWidth(150)
+            return pb
+
+        def _run_status(text: str) -> QLabel:
+            return ElidedLabel(text)
+
+        # Analyzed file: standardize
+        self.run_analyzed, ra = _run_row()
+        self.btn_standardize = QPushButton("Standardize curves")
+        self.btn_standardize.setToolTip("Standardize the mapped curves (legacy parity) and use them in all tabs.")
+        self.btn_standardize.clicked.connect(self._standardize_curves)
+        ra.addWidget(self.btn_standardize)
+        self.btn_std_cancel = QPushButton("Cancel")
+        self.btn_std_cancel.setEnabled(False)
+        self.btn_std_cancel.clicked.connect(self._cancel_standardize)
+        ra.addWidget(self.btn_std_cancel)
+        self.pb_standardize = _run_progress()
+        ra.addWidget(self.pb_standardize)
+        self.lbl_standardized = _run_status("Standardized curves: not generated")
+        ra.addWidget(self.lbl_standardized, 1)
+        run_lay.addWidget(self.run_analyzed)
+
+        # RAW: analyze
+        self.run_raw, rr = _run_row()
+        self.btn_raw_analyze = QPushButton("Analyze RAW (Vali)")
+        self.btn_raw_analyze.clicked.connect(self._analyze_raw)
+        rr.addWidget(self.btn_raw_analyze)
+        self.btn_raw_cancel = QPushButton("Cancel")
+        self.btn_raw_cancel.setEnabled(False)
+        self.btn_raw_cancel.clicked.connect(self._cancel_raw_analyze)
+        rr.addWidget(self.btn_raw_cancel)
+        self.btn_raw_use = QPushButton("Use analyzed file")
+        self.btn_raw_use.clicked.connect(self._use_raw_analyzed_as_active_curves)
+        self.btn_raw_use.setEnabled(False)
+        rr.addWidget(self.btn_raw_use)
+        self.btn_raw_save = QPushButton("Save analyzed CSV")
+        self.btn_raw_save.clicked.connect(self._save_raw_analyzed_csv)
+        self.btn_raw_save.setEnabled(False)
+        rr.addWidget(self.btn_raw_save)
+        self.pb_raw_analyze = _run_progress()
+        rr.addWidget(self.pb_raw_analyze)
+        self.lbl_raw_status = _run_status("RAW status: waiting")
+        rr.addWidget(self.lbl_raw_status, 1)
+        run_lay.addWidget(self.run_raw)
+
+        # RAW + update: merge into the previous analyzed file
+        self.run_merge, rm = _run_row()
+        self.btn_merge_mapping = QPushButton("Merge mapping...")
+        self.btn_merge_mapping.setToolTip("Choose how RAW columns map onto the previous analyzed file.")
+        self.btn_merge_mapping.clicked.connect(self._open_merge_mapping_dialog)
+        rm.addWidget(self.btn_merge_mapping)
+        self.btn_raw_merge = QPushButton("Merge into previous analyzed")
+        self.btn_raw_merge.clicked.connect(self._merge_raw_into_previous)
+        self.btn_raw_merge.setEnabled(False)
+        rm.addWidget(self.btn_raw_merge)
+        self.btn_raw_merge_cancel = QPushButton("Cancel merge")
+        self.btn_raw_merge_cancel.clicked.connect(self._cancel_raw_merge)
+        self.btn_raw_merge_cancel.setEnabled(False)
+        rm.addWidget(self.btn_raw_merge_cancel)
+        self.btn_raw_merged_use = QPushButton("Use merged file")
+        self.btn_raw_merged_use.clicked.connect(self._use_raw_merged_as_active_curves)
+        self.btn_raw_merged_use.setEnabled(False)
+        rm.addWidget(self.btn_raw_merged_use)
+        self.btn_raw_merged_save = QPushButton("Save merged CSV")
+        self.btn_raw_merged_save.clicked.connect(self._save_raw_merged_csv)
+        self.btn_raw_merged_save.setEnabled(False)
+        rm.addWidget(self.btn_raw_merged_save)
+        self.pb_raw_merge = _run_progress()
+        rm.addWidget(self.pb_raw_merge)
+        self.lbl_merge_status = _run_status("Merge status: waiting")
+        rm.addWidget(self.lbl_merge_status, 1)
+        run_lay.addWidget(self.run_merge)
+
+        # Last log message + log window, latest result, reset
+        tail = QHBoxLayout()
+        tail.setSpacing(6)
+        self.lbl_last_log = ElidedLabel("Log: no messages yet")
+        self.lbl_last_log.setProperty("caption", True)
+        tail.addWidget(self.lbl_last_log, 1)
+        self.btn_preview_result = QPushButton("Preview latest table")
+        self.btn_preview_result.setProperty("chipAction", True)
+        self.btn_preview_result.setToolTip("Open the last loaded or computed table in a separate window.")
+        self.btn_preview_result.clicked.connect(lambda _=False: self._show_preview_of("latest"))
+        tail.addWidget(self.btn_preview_result)
+        self.btn_log = QPushButton("Log")
+        self.btn_log.setProperty("chipAction", True)
+        self.btn_log.setToolTip("Open the full Data Upload log in a separate window.")
+        self.btn_log.clicked.connect(self._open_log_window)
+        tail.addWidget(self.btn_log)
+        self.btn_reset_session = QPushButton("Reset loaded data")
+        self.btn_reset_session.setProperty("chipAction", True)
+        self.btn_reset_session.clicked.connect(self._reset_session)
+        tail.addWidget(self.btn_reset_session)
+        run_lay.addLayout(tail)
+        root.addWidget(run_box)
+
+        # ======== Active in all tabs ========
+        active = QFrame()
+        active.setObjectName("ActiveStrip")
+        act_lay = QVBoxLayout(active)
+        act_lay.setContentsMargins(12, 8, 12, 8)
+        act_lay.setSpacing(4)
+        act_row = QHBoxLayout()
+        act_row.setSpacing(12)
+        self.lbl_active_source = QLabel("Active curves source for panels: none")
+        self.lbl_active_source.setWordWrap(True)
+        act_row.addWidget(self.lbl_active_source, 1)
+        # Shown only when the active curves mix normalization types (e.g. soil and
+        # air samples on one plate): all tabs then show one type at a time.
+        self.norm_type_row = QWidget()
+        self.norm_type_row.setObjectName("CardBody")
+        ntl = QHBoxLayout(self.norm_type_row)
+        ntl.setContentsMargins(0, 0, 0, 0)
+        ntl.addWidget(QLabel("Normalization type shown in all tabs"))
+        self.cb_norm_type_view = QComboBox()
+        self.cb_norm_type_view.currentIndexChanged.connect(self._on_norm_type_view_changed)
+        ntl.addWidget(self.cb_norm_type_view, 1)
+        self.norm_type_row.setVisible(False)
+        act_row.addWidget(self.norm_type_row)
+        self.btn_preview_active = QPushButton("Open active table")
+        self.btn_preview_active.setProperty("chipAction", True)
+        self.btn_preview_active.setToolTip("Open the curves table used by all tabs in a separate window.")
+        self.btn_preview_active.clicked.connect(lambda _=False: self._show_preview_of("active"))
+        act_row.addWidget(self.btn_preview_active)
+        act_lay.addLayout(act_row)
+        self.lbl_norm_type_info = QLabel("")
+        self.lbl_norm_type_info.setWordWrap(True)
+        self.lbl_norm_type_info.setVisible(False)
+        act_lay.addWidget(self.lbl_norm_type_info)
+        self._norm_mixed_shown = False
+        root.addWidget(active)
+
+        # ======== Separate windows: log, preview, merge mapping ========
+        self._log_dialog = QDialog(self)
+        self._log_dialog.setWindowTitle("Data Upload log")
+        self._log_dialog.setModal(False)
+        self._log_dialog.resize(820, 460)
+        log_lay = QVBoxLayout(self._log_dialog)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        info_layout.addWidget(self.log)
-        left.addWidget(info_box, stretch=1)
-        left.addStretch(1)
+        log_lay.addWidget(self.log)
+        self.log.textChanged.connect(self._update_last_log_line)
 
-        left_scroll = _wrap_scroll(left_panel, horizontal=False)
-        left_scroll.setMinimumWidth(560)
-        left_scroll.setMaximumWidth(760)
+        self._preview_dialog = TablePreviewDialog(self)
+        self.preview = self._preview_dialog.table
+        self._preview_latest: tuple[pd.DataFrame, str] | None = None
 
-        right_panel = QWidget()
-        right = QVBoxLayout(right_panel)
-        right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(8)
+        self._merge_dialog = QDialog(self)
+        self._merge_dialog.setWindowTitle("Merge mapping")
+        self._merge_dialog.setModal(False)
+        self._merge_dialog.resize(560, 520)
+        md_lay = QVBoxLayout(self._merge_dialog)
+        md_intro = QLabel(
+            "How each RAW-analyzed column is written into the previous analyzed file. "
+            "'Auto' keeps the automatic choice; 'Do not import' leaves the column out."
+        )
+        md_intro.setWordWrap(True)
+        md_lay.addWidget(md_intro)
+        merge_map_group = QGroupBox("Merge mapping (RAW -> previous analyzed schema)")
+        self.merge_map_group = merge_map_group
+        merge_map_form = _new_form()
+        merge_map_group.setLayout(merge_map_form)
+        self.merge_map_boxes: dict[str, QComboBox] = {}
+        for src in RAW_ANALYZED_MERGE_FIELDS:
+            cb = QComboBox()
+            cb.addItem("Auto", "")
+            cb.addItem("Do not import", MERGE_MAPPING_SKIP)
+            cb.setMinimumWidth(240)
+            merge_map_form.addRow(src, cb)
+            self.merge_map_boxes[src] = cb
+        md_lay.addWidget(merge_map_group, 1)
+        md_btns = QHBoxLayout()
+        self.btn_merge_auto_map = QPushButton("Auto-map merge targets")
+        self.btn_merge_auto_map.clicked.connect(self._auto_fill_merge_mapping)
+        self.btn_merge_auto_map.setEnabled(False)
+        md_btns.addWidget(self.btn_merge_auto_map)
+        md_btns.addStretch(1)
+        md_close = QPushButton("Close")
+        md_close.clicked.connect(self._merge_dialog.close)
+        md_btns.addWidget(md_close)
+        md_lay.addLayout(md_btns)
 
-        preview_box = QGroupBox("Preview")
-        preview_layout = QVBoxLayout(preview_box)
-        self.preview = QTableWidget()
-        preview_layout.addWidget(self.preview)
-        right.addWidget(preview_box, stretch=1)
-
-        splitter.addWidget(left_scroll)
-        splitter.addWidget(right_panel)
-        splitter.setChildrenCollapsible(False)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([620, 1080])
         self._refresh_merge_mapping_controls()
         self._apply_raw_platform_defaults()
         self._on_raw_method_changed()
+        self._sync_mode_buttons()
         self._apply_workflow_mode_ui()
+
+    def _sync_mode_buttons(self, *_args: Any) -> None:
+        btn = self._mode_buttons.button(max(0, self.cb_workflow_mode.currentIndex()))
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+
+    def _update_last_log_line(self) -> None:
+        txt = self.log.document().lastBlock().text().strip()
+        if not txt:
+            return
+        self.lbl_last_log.setText(txt[:2000])
+
+    def _open_log_window(self) -> None:
+        self._log_dialog.show()
+        self._log_dialog.raise_()
+        self._log_dialog.activateWindow()
+        sb = self.log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _open_merge_mapping_dialog(self) -> None:
+        self._merge_dialog.show()
+        self._merge_dialog.raise_()
+        self._merge_dialog.activateWindow()
+
+    def _show_preview_of(self, kind: str) -> None:
+        df: pd.DataFrame | None = None
+        title = ""
+        table: LoadedTable | None = None
+        if kind == "curves":
+            table, title = self.state.curves_raw, "Analyzed file"
+        elif kind == "raw":
+            table, title = self.raw_input, "RAW file"
+        elif kind == "previous":
+            table, title = self.prev_analyzed_input, "Previous analyzed file"
+        elif kind == "metadata":
+            table = self._metadata_upload_raw if self._metadata_upload_raw is not None else self.state.metadata
+            title = "Metadata file"
+        elif kind == "active":
+            table = self.state.curves_standardized if self.state.curves_standardized is not None else self.state.curves_raw
+            title = "Active curves (all tabs)"
+        elif kind == "latest" and self._preview_latest is not None:
+            df, title = self._preview_latest
+        if table is not None:
+            df = table.df
+            try:
+                title = f"{title} · {Path(table.path).name}"
+            except Exception:
+                pass
+        if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+            QMessageBox.information(self, "Preview", f"{title or 'Table'}: nothing loaded yet.")
+            return
+        self._preview_dialog.show_table(df, title, kind=kind)
 
     def _pick_file(self, title: str) -> Path | None:
         selected, _ = QFileDialog.getOpenFileName(
@@ -2990,14 +3643,24 @@ class DataUploadTab(QWidget):
         mode = self._workflow_mode()
         is_analyzed = mode == "analyzed_upload"
         is_raw_analyze = mode == "raw_analyze"
+        is_raw_update = mode == "raw_update_existing"
 
+        # Card 1 (files), card 2 (columns), card 3 (normalization), run bar.
+        self.files_analyzed.setVisible(is_analyzed)
+        self.files_raw.setVisible(not is_analyzed)
+        self.files_prev.setVisible(is_raw_update)
         self.std_box.setVisible(is_analyzed)
+        self.raw_map_box.setVisible(not is_analyzed)
         self.raw_box.setVisible(not is_analyzed)
         self.meta_box.setVisible(True)
         self.nm_box.setVisible(True)
+        self.run_analyzed.setVisible(is_analyzed)
+        self.run_raw.setVisible(not is_analyzed)
+        self.run_merge.setVisible(is_raw_update)
+        if not is_raw_update and self._merge_dialog.isVisible():
+            self._merge_dialog.close()
 
         self.btn_curves.setEnabled(is_analyzed)
-        self.btn_curves.setText("Load analyzed file" if is_analyzed else "Load curves file (legacy)")
 
         if is_analyzed:
             self.lbl_workflow_hint.setText(
@@ -3007,7 +3670,7 @@ class DataUploadTab(QWidget):
         elif is_raw_analyze:
             self.lbl_workflow_hint.setText(
                 "Use this mode to analyze RAW into a new analyzed table. "
-                "Merge controls are hidden because no previous analyzed file is required."
+                "No previous analyzed file is needed."
             )
         else:
             self.lbl_workflow_hint.setText(
@@ -3051,6 +3714,7 @@ class DataUploadTab(QWidget):
         has_raw_merged = self.raw_merged_df is not None
 
         self.btn_raw_load.setEnabled(not any_running)
+        self.btn_raw_sheet.setEnabled(has_raw_input and not any_running)
         self.btn_raw_auto_map.setEnabled(has_raw_input and not any_running)
         self.btn_raw_clear_map.setEnabled(not any_running)
         self.btn_raw_analyze.setEnabled(has_raw_input and not any_running)
@@ -3060,6 +3724,7 @@ class DataUploadTab(QWidget):
 
         self.btn_prev_analyzed_load.setEnabled(is_raw_update and not any_running)
         self.merge_map_group.setEnabled(is_raw_update and has_prev and not any_running)
+        self.btn_merge_mapping.setEnabled(is_raw_update and not any_running)
         self.btn_merge_auto_map.setEnabled(is_raw_update and has_prev and not any_running)
         self.btn_raw_merge.setEnabled(is_raw_update and has_prev and has_raw_analyzed and not any_running)
         self.btn_raw_merged_use.setEnabled(is_raw_update and has_raw_merged and not any_running)
@@ -3093,7 +3758,7 @@ class DataUploadTab(QWidget):
         if kind == "curves":
             self.state.set_curves_raw(loaded)
             self.lbl_standardized.setText("Standardized curves: not generated")
-            self._render_preview(df)
+            self._render_preview(df, title=f"Analyzed file - {path.name}")
             # Pre-fill mapping fields to make upload workflow less manual.
             self._auto_fill_mapping()
             if self.cb_nm_method.currentData() == "auto":
@@ -3103,7 +3768,7 @@ class DataUploadTab(QWidget):
             # then publish mapped metadata into shared app state.
             self._meta_map_applying = False
             self._metadata_upload_raw = loaded
-            self._render_preview(df)
+            self._render_preview(df, title=f"Metadata file - {path.name}")
             try:
                 self._auto_fill_metadata_mapping()
             except Exception as exc:
@@ -3146,7 +3811,9 @@ class DataUploadTab(QWidget):
         path = self._pick_file("Select RAW file")
         if path is None:
             return
-        self._load_raw_input_from_path(path, show_errors=True)
+        if self._load_raw_input_from_path(path, show_errors=True):
+            # Show the plate right after the user loads a file.
+            QTimer.singleShot(0, self._open_raw_sample_sheet)
 
     def _load_raw_input_from_path(self, path: Path, *, show_errors: bool = True) -> bool:
         try:
@@ -3159,11 +3826,13 @@ class DataUploadTab(QWidget):
         self.raw_input = LoadedTable(path=path, df=df)
         self.raw_analyzed_df = None
         self.raw_merged_df = None
+        self.raw_sample_overrides = {}
+        self._update_raw_sheet_label()
         self.lbl_raw_file.setText(f"RAW input: {path.name} | rows={len(df)} cols={len(df.columns)}")
         self.lbl_raw_status.setText("RAW status: file loaded, configure mapping/method and run Analyze RAW.")
         self.pb_raw_analyze.setValue(0)
         self.pb_raw_merge.setValue(0)
-        self._render_preview(df)
+        self._render_preview(df, title=f"RAW file - {path.name}")
         self._auto_fill_raw_mapping()
         self._refresh_merge_mapping_controls()
         self.log.append(f"[raw] loaded '{path.name}' | rows={len(df)} cols={len(df.columns)}")
@@ -3376,6 +4045,135 @@ class DataUploadTab(QWidget):
             out[src] = str(cb.currentData() or "")
         return out
 
+    def _raw_mapping_cfg_kwargs(self) -> dict[str, Any]:
+        """Mapping and grouping options of the RAW panel (shared by the analysis
+        and the sample sheet, so both resolve samples the same way)."""
+        return {
+            "map_sample": self._mapping_value(self.raw_map_sample),
+            "map_temp": self._mapping_value(self.raw_map_temp),
+            "map_ff": self._mapping_value(self.raw_map_ff),
+            "map_size": self._mapping_value(self.raw_map_size),
+            "map_location": self._mapping_value(self.raw_map_location),
+            "map_control": self._mapping_value(self.raw_map_control),
+            "map_dilution": self._mapping_value(self.raw_map_dilution),
+            "auto_dilution_from_sample": self.chk_raw_auto_dil.isChecked(),
+            "sample_type": str(self.cb_raw_sample_type.currentData() or SAMPLE_TYPE_ENVIRONMENTAL),
+            "manual_size_value": self.in_raw_manual_size.text().strip(),
+            "manual_location_value": self.in_raw_manual_location.text().strip(),
+            "auto_control_from_sample": self.chk_raw_auto_ctrl.isChecked(),
+            "control_detection_keywords": self.in_raw_control_keywords.text().strip(),
+        }
+
+    # RAW panel parameter key -> RawAnalyzeConfig field (per-sample normalization).
+    _RAW_PARAM_FIELD = {
+        "mass_conc": "mass_conc_g_per_ml",
+        "wash_volume": "wash_volume_ml",
+        "sample_mass": "sample_mass_g",
+        "cell_conc": "cell_conc_per_ml",
+        "area_per_drop": "area_per_drop_m2",
+        "bet_area": "bet_area_m2_per_g",
+        "air_filter_frac": "air_filter_fraction_x",
+        "air_volume_l": "air_sampled_volume_L",
+        "filter_area": "filter_exposed_area",
+        "drop_area": "droplet_footprint_area",
+        "custom_dose": "custom_dose_per_drop",
+        "protein_mass_conc": "protein_mass_conc_mg_per_ml",
+        "protein_molar_mass": "protein_molar_mass_kda",
+        "protein_molar_conc": "protein_molar_conc_um",
+    }
+
+    def _raw_normalization_spec(self) -> dict[str, Any]:
+        """Run-level method/parameters and per-method parameter fields, for the
+        sample sheet's per-sample normalization editor."""
+        widgets = self._raw_param_widgets()
+        base_labels: dict[str, str] = {}
+        for key in self._RAW_PARAM_FIELD:
+            lw = self.raw_method_form.labelForField(widgets[key]) if hasattr(self, "raw_method_form") else None
+            base_labels[key] = lw.text() if isinstance(lw, QLabel) else key
+        base_labels.update(RAW_PARAM_DEFAULT_LABELS)
+
+        def _fields(method: str, mode: str = "mass") -> list[tuple[str, str]]:
+            req = _raw_method_required_params(method, protein_input_mode=mode)
+            over = RAW_PARAM_LABEL_OVERRIDES.get(method, {})
+            return [
+                (self._RAW_PARAM_FIELD[k], over.get(k, base_labels[k]))
+                for k in self._RAW_PARAM_FIELD
+                if k in req
+            ]
+
+        fields = {key: _fields(key) for _label, key in RAW_WORKFLOW_METHOD_OPTIONS}
+        fields["protein_molecules_nn:molar"] = _fields("protein_molecules_nn", "molar")
+        run_params: dict[str, Any] = {
+            field: float(widgets[key].value()) for key, field in self._RAW_PARAM_FIELD.items()
+        }
+        run_params["protein_input_mode"] = str(self.cb_raw_protein_input.currentData() or "mass")
+        units = {
+            key: _unicode_units(str(meta.get("units") or ""))
+            for key, meta in RAW_WORKFLOW_AXIS_META.items()
+        }
+        return {
+            "run_method": str(self.cb_raw_method.currentData() or "mass_extraction_nm"),
+            "run_params": run_params,
+            "method_units": units,
+            "fields": fields,
+        }
+
+    def _update_raw_sheet_label(self) -> None:
+        ov = self.raw_sample_overrides or {}
+        if not ov:
+            self.lbl_raw_sheet.setText("Sample sheet: no corrections")
+            return
+        n_dil = sum(1 for v in ov.values() if v.get("dilution") is not None)
+        n_ctrl = sum(1 for v in ov.values() if v.get("control") is not None)
+        n_meth = sum(1 for v in ov.values() if str(v.get("method") or "").strip())
+        n_group = sum(1 for v in ov.values() if ("size" in v or "location" in v or "sample_type" in v))
+        names = ", ".join(list(ov.keys())[:4]) + (" ..." if len(ov) > 4 else "")
+        self.lbl_raw_sheet.setText(
+            f"Sample sheet: {len(ov)} sample(s) changed (dilution {n_dil}, control {n_ctrl}, "
+            f"type/size/location {n_group}, own normalization {n_meth}): {names}"
+        )
+
+    def _open_raw_sample_sheet(self) -> None:
+        if self.raw_input is None:
+            QMessageBox.warning(self, "Missing RAW input", "Load a RAW file first.")
+            return
+        if self._raw_analyze_running() or self._raw_merge_running():
+            QMessageBox.information(self, "RAW workflow", "Wait for the running RAW task to finish.")
+            return
+        try:
+            spec = self._raw_normalization_spec()
+            cfg = RawAnalyzeConfig(**self._raw_mapping_cfg_kwargs(), method=spec["run_method"])
+            result = build_raw_sample_sheet(self.raw_input.df, cfg, overrides=self.raw_sample_overrides)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Plate and sample sheet",
+                f"Could not build the sample sheet with the current RAW mapping:\n\n{exc}",
+            )
+            self.log.append(f"[raw-sheet] ERROR: {exc}")
+            return
+        dlg = PlateSampleSheetDialog(result, file_name=self.raw_input.path.name, norm_spec=spec, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        new_ov = dlg.overrides()
+        if new_ov == (self.raw_sample_overrides or {}):
+            self.log.append("[raw-sheet] closed, no change.")
+            return
+        self.raw_sample_overrides = new_ov
+        self._update_raw_sheet_label()
+        had_results = self.raw_analyzed_df is not None or self.raw_merged_df is not None
+        self.raw_analyzed_df = None
+        self.raw_merged_df = None
+        self.pb_raw_analyze.setValue(0)
+        self.pb_raw_merge.setValue(0)
+        self.lbl_raw_status.setText(
+            "RAW status: sample sheet changed, run Analyze RAW again."
+            if had_results
+            else "RAW status: sample sheet updated, run Analyze RAW."
+        )
+        self.log.append(f"[raw-sheet] corrections: {new_ov if new_ov else 'none'}")
+        self._refresh_raw_action_controls()
+
     def _analyze_raw(self) -> None:
         if self._raw_analyze_running() or self._raw_merge_running():
             QMessageBox.information(self, "RAW workflow", "A RAW task is already running.")
@@ -3410,22 +4208,8 @@ class DataUploadTab(QWidget):
             return
 
         cfg = RawAnalyzeConfig(
-            map_sample=self._mapping_value(self.raw_map_sample),
-            map_temp=self._mapping_value(self.raw_map_temp),
-            map_ff=self._mapping_value(self.raw_map_ff),
-            map_size=self._mapping_value(self.raw_map_size),
-            map_location=self._mapping_value(self.raw_map_location),
-            map_control=self._mapping_value(self.raw_map_control),
-            map_dilution=self._mapping_value(self.raw_map_dilution),
-            auto_dilution_from_sample=self.chk_raw_auto_dil.isChecked(),
-            use_size_grouping=self.chk_raw_use_size.isChecked(),
-            size_single_label=self.in_raw_size_single.text().strip(),
-            manual_size_value=self.in_raw_manual_size.text().strip(),
-            use_location_grouping=self.chk_raw_use_location.isChecked(),
-            location_single_label=self.in_raw_location_single.text().strip(),
-            manual_location_value=self.in_raw_manual_location.text().strip(),
-            auto_control_from_sample=self.chk_raw_auto_ctrl.isChecked(),
-            control_detection_keywords=self.in_raw_control_keywords.text().strip(),
+            **self._raw_mapping_cfg_kwargs(),
+            sample_overrides=dict(self.raw_sample_overrides) or None,
             method=method,
             n0=int(self.sp_raw_n0.value()),
             droplet_volume_ul=float(self.sp_raw_drop_ul.value()),
@@ -3496,7 +4280,7 @@ class DataUploadTab(QWidget):
             self.raw_analyzed_df = out_df
             self.raw_merged_df = None
             self._refresh_merge_mapping_controls()
-            self._render_preview(out_df, max_rows=40)
+            self._render_preview(out_df, max_rows=40, title="RAW analyzed result")
             self.lbl_raw_status.setText(f"RAW status: {status}")
             self.log.append(f"[raw] {status}")
             if axis_label:
@@ -3624,7 +4408,7 @@ class DataUploadTab(QWidget):
                 raise ValueError("RAW merge result missing dataframe.")
             msg = str(payload.get("status") or "")
             self.raw_merged_df = merged
-            self._render_preview(merged, max_rows=40)
+            self._render_preview(merged, max_rows=40, title="Merged result")
             self.lbl_merge_status.setText(f"Merge status: {msg}")
             self.log.append(f"[raw-merge] {msg}")
         except Exception as exc:
@@ -3898,7 +4682,7 @@ class DataUploadTab(QWidget):
             # metadata_changed in the next event-loop tick.
             self.state.metadata = LoadedTable(path=source.path, df=df2)
             QTimer.singleShot(0, self.state.metadata_changed.emit)
-            self._render_preview(df2)
+            self._render_preview(df2, title="Mapped metadata")
             self.lbl_meta_map_status.setText(
                 f"Metadata mapping applied | Sample<={sample_src} | selected_metadata_cols={max(len(df2.columns) - 1, 0)}"
             )
@@ -3917,7 +4701,12 @@ class DataUploadTab(QWidget):
         label = None
         if method == "auto":
             table = self.state.curves_standardized if self.state.curves_standardized is not None else self.state.curves_raw
-            if table is not None:
+            if self.state.normalization_type is not None and self.state.curves_standardized_full is not None:
+                # Mixed normalization types: label of the selected type's samples.
+                full = self.state.curves_standardized_full.df
+                sel_rows = full.loc[full["normalization_method"].map(type_of_method) == self.state.normalization_type]
+                label = _extract_nm_axis_label_from_df(sel_rows) if len(sel_rows) else None
+            elif table is not None:
                 label = _extract_nm_axis_label_from_df(table.df)
         if not label:
             label = _nm_axis_label_from_method(method if method != "auto" else "mass_extraction_nm")
@@ -4005,6 +4794,8 @@ class DataUploadTab(QWidget):
         self.prev_analyzed_input = None
         self.raw_analyzed_df = None
         self.raw_merged_df = None
+        self.raw_sample_overrides = {}
+        self._update_raw_sheet_label()
         self._metadata_upload_raw = None
         self.pb_standardize.setValue(0)
         self.pb_raw_analyze.setValue(0)
@@ -4040,9 +4831,8 @@ class DataUploadTab(QWidget):
             map_control=self._mapping_value(self.map_control),
             map_dilution=self._mapping_value(self.map_dilution),
             map_ff=self._mapping_value(self.map_ff),
-            use_size_grouping=self.chk_size_grouping.isChecked(),
+            sample_type=str(self.cb_sample_type.currentData() or SAMPLE_TYPE_ENVIRONMENTAL),
             manual_size_value=self.in_manual_size.text().strip(),
-            use_location_grouping=self.chk_location_grouping.isChecked(),
             manual_location_value=self.in_manual_location.text().strip(),
             auto_dilution_from_sample=self.chk_auto_dil.isChecked(),
             auto_control_from_sample=self.chk_auto_ctrl.isChecked(),
@@ -4103,7 +4893,7 @@ class DataUploadTab(QWidget):
                 raise ValueError("Curves source changed during standardization.")
             std_path = self.state.curves_raw.path.with_suffix("")
             self.state.set_curves_standardized(LoadedTable(path=std_path, df=out))
-            self._render_preview(out)
+            self._render_preview(out, title="Standardized curves")
 
             self.log.append(
                 "[curves-standardize] ok | "
@@ -4141,8 +4931,15 @@ class DataUploadTab(QWidget):
         except Exception as exc:
             self.log.append(f"[curves-standardize] cancel request error: {exc}")
 
-    def _render_preview(self, df: pd.DataFrame, max_rows: int = 25) -> None:
-        _render_table(self.preview, df, max_rows=max_rows)
+    def _render_preview(self, df: pd.DataFrame, max_rows: int = 25, title: str = "Latest table") -> None:
+        # The preview lives in a separate window: remember the latest table and
+        # refresh the window only if it is open on "latest table". max_rows is
+        # kept for call compatibility; the window shows its own row count.
+        safe = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+        self._preview_latest = (safe, title) if not safe.empty else None
+        dlg = self._preview_dialog
+        if dlg.isVisible() and dlg.kind == "latest":
+            dlg.show_table(safe, title, kind="latest", activate=False)
 
     def _on_state_curves_changed(self) -> None:
         raw = self.state.curves_raw
@@ -4180,6 +4977,50 @@ class DataUploadTab(QWidget):
             self.lbl_metadata.setText(
                 f"Metadata: {meta.path.name} | rows={len(meta.df)} cols={len(meta.df.columns)}"
             )
+
+    def _on_norm_type_view_changed(self, *_args: Any) -> None:
+        key = self.cb_norm_type_view.currentData()
+        if key:
+            self.state.set_normalization_type(str(key))
+
+    def _on_normalization_types_changed(self) -> None:
+        types = list(self.state.normalization_types)
+        mixed = len(types) >= 2 and self.state.normalization_type is not None
+        full = self.state.curves_standardized_full.df if self.state.curves_standardized_full is not None else None
+        self.cb_norm_type_view.blockSignals(True)
+        try:
+            self.cb_norm_type_view.clear()
+            for t in types if mixed else []:
+                unit = ""
+                if full is not None and "normalization_units" in full.columns:
+                    rows = full.loc[full["normalization_method"].map(type_of_method) == t, "normalization_units"].dropna()
+                    unit = _unicode_units(str(rows.iloc[0])) if len(rows) else ""
+                self.cb_norm_type_view.addItem(f"{TYPE_LABELS.get(t, t)}" + (f" ({unit})" if unit else ""), t)
+            if mixed:
+                self.cb_norm_type_view.setCurrentIndex(max(0, self.cb_norm_type_view.findData(self.state.normalization_type)))
+        finally:
+            self.cb_norm_type_view.blockSignals(False)
+        self.norm_type_row.setVisible(mixed)
+        self.lbl_norm_type_info.setVisible(mixed)
+        if mixed and full is not None:
+            parts = []
+            for t in types:
+                meths = methods_present(full, t)
+                txt = ", ".join(f"{METHOD_SHORT_LABELS.get(m, m)} x{n}" for m, n in meths.items())
+                parts.append(f"{TYPE_LABELS.get(t, t)}: {txt}")
+            self.lbl_norm_type_info.setText(
+                "These curves mix normalization types with different units; every tab shows the selected "
+                "type only (controls are kept for the frozen fraction). Samples: " + "; ".join(parts) + "."
+            )
+            # The Y-axis label must follow the selected type.
+            sel_rows = full.loc[full["normalization_method"].map(type_of_method) == self.state.normalization_type]
+            label = _extract_nm_axis_label_from_df(sel_rows) if len(sel_rows) else None
+            if label:
+                self.state.set_nm_axis_label(_coerce_nm_axis_label(label))
+            self.log.append(f"[normalization-type] showing '{self.state.normalization_type}' of {types}")
+        elif self._norm_mixed_shown and self.cb_nm_method.currentData() == "auto":
+            self._apply_nm_method_selection()
+        self._norm_mixed_shown = mixed
 
     def _on_nm_axis_label_changed(self) -> None:
         self.lbl_nm_axis.setText(f"Current Y-axis label: {_format_math_exponents(self.state.nm_axis_label)}")
@@ -4241,9 +5082,8 @@ class DataUploadTab(QWidget):
             },
             "curves_mapping": mappings,
             "curves_options": {
-                "use_size_grouping": bool(self.chk_size_grouping.isChecked()),
+                "sample_type": str(self.cb_sample_type.currentData() or SAMPLE_TYPE_ENVIRONMENTAL),
                 "manual_size": self.in_manual_size.text().strip(),
-                "use_location_grouping": bool(self.chk_location_grouping.isChecked()),
                 "manual_location": self.in_manual_location.text().strip(),
                 "auto_dilution": bool(self.chk_auto_dil.isChecked()),
                 "auto_control": bool(self.chk_auto_ctrl.isChecked()),
@@ -4251,11 +5091,8 @@ class DataUploadTab(QWidget):
             },
             "raw_mapping": raw_mappings,
             "raw_options": {
-                "use_size_grouping": bool(self.chk_raw_use_size.isChecked()),
-                "size_single_label": self.in_raw_size_single.text().strip(),
+                "sample_type": str(self.cb_raw_sample_type.currentData() or SAMPLE_TYPE_ENVIRONMENTAL),
                 "manual_size": self.in_raw_manual_size.text().strip(),
-                "use_location_grouping": bool(self.chk_raw_use_location.isChecked()),
-                "location_single_label": self.in_raw_location_single.text().strip(),
                 "manual_location": self.in_raw_manual_location.text().strip(),
                 "auto_dilution": bool(self.chk_raw_auto_dil.isChecked()),
                 "auto_control": bool(self.chk_raw_auto_ctrl.isChecked()),
@@ -4334,10 +5171,13 @@ class DataUploadTab(QWidget):
             self._set_mapping_field_value(field, mappings.get(k, ""))
 
         copt = payload.get("curves_options", {}) if isinstance(payload.get("curves_options"), dict) else {}
-        self.chk_size_grouping.setChecked(_as_bool(copt.get("use_size_grouping"), True))
-        self.in_manual_size.setText(str(copt.get("manual_size", self.in_manual_size.text())).strip())
-        self.chk_location_grouping.setChecked(_as_bool(copt.get("use_location_grouping"), True))
-        self.in_manual_location.setText(str(copt.get("manual_location", self.in_manual_location.text())).strip())
+        _restore_sample_type_options(
+            copt,
+            self.cb_sample_type,
+            self.in_manual_size,
+            self.in_manual_location,
+            old_defaults={"manual_size": "b_5_m", "manual_location": "(unknown)"},
+        )
         self.chk_auto_dil.setChecked(_as_bool(copt.get("auto_dilution"), True))
         self.chk_auto_ctrl.setChecked(_as_bool(copt.get("auto_control"), True))
         self.in_control_keywords.setText(str(copt.get("control_keywords", self.in_control_keywords.text())).strip())
@@ -4347,12 +5187,13 @@ class DataUploadTab(QWidget):
             field.setText(str(raw_map.get(k, "")).strip())
 
         ropt = payload.get("raw_options", {}) if isinstance(payload.get("raw_options"), dict) else {}
-        self.chk_raw_use_size.setChecked(_as_bool(ropt.get("use_size_grouping"), True))
-        self.in_raw_size_single.setText(str(ropt.get("size_single_label", self.in_raw_size_single.text())).strip())
-        self.in_raw_manual_size.setText(str(ropt.get("manual_size", self.in_raw_manual_size.text())).strip())
-        self.chk_raw_use_location.setChecked(_as_bool(ropt.get("use_location_grouping"), True))
-        self.in_raw_location_single.setText(str(ropt.get("location_single_label", self.in_raw_location_single.text())).strip())
-        self.in_raw_manual_location.setText(str(ropt.get("manual_location", self.in_raw_manual_location.text())).strip())
+        _restore_sample_type_options(
+            ropt,
+            self.cb_raw_sample_type,
+            self.in_raw_manual_size,
+            self.in_raw_manual_location,
+            old_defaults={},
+        )
         self.chk_raw_auto_dil.setChecked(_as_bool(ropt.get("auto_dilution"), True))
         self.chk_raw_auto_ctrl.setChecked(_as_bool(ropt.get("auto_control"), True))
         self.in_raw_control_keywords.setText(str(ropt.get("control_keywords", self.in_raw_control_keywords.text())).strip())
@@ -4445,6 +5286,10 @@ class FreezingCurvesTab(QWidget):
         self._last_mean_fig: go.Figure | None = None
         self._fc_thread: QThread | None = None
         self._fc_worker: LongTaskWorker | None = None
+        self._nmt_thread: QThread | None = None
+        self._nmt_worker: LongTaskWorker | None = None
+        self._nmt_table: pd.DataFrame | None = None
+        self._nmt_temps: list[float] = []
         self._shape_boxes: dict[str, QComboBox] = {}
         self._build_ui()
         self.state.curves_raw_changed.connect(self._on_state_changed)
@@ -4492,7 +5337,6 @@ class FreezingCurvesTab(QWidget):
 
         self.shape_group = QGroupBox("Location shapes")
         self.shape_form = QFormLayout(self.shape_group)
-        left_lay.addWidget(self.shape_group)
 
         self.chk_include_controls = QCheckBox("Include control curves")
         self.chk_include_controls.setChecked(False)
@@ -4541,7 +5385,6 @@ class FreezingCurvesTab(QWidget):
         style_lay.addRow("Main title", self.in_plot_title)
         self.in_plot_subtitle = QLineEdit("")
         style_lay.addRow("Main subtitle", self.in_plot_subtitle)
-        left_lay.addWidget(style_box)
 
         cfg_box = QGroupBox("Mean ± CI settings")
         cfg_lay = QFormLayout(cfg_box)
@@ -4569,17 +5412,14 @@ class FreezingCurvesTab(QWidget):
         self.pb_run = QProgressBar()
         self.pb_run.setRange(0, 100)
         self.pb_run.setValue(0)
-        left_lay.addWidget(self.pb_run)
 
         self.export_main = PlotExportBox("Main curves export", default_stem="freezing_curves")
         self.export_main.btn_export.clicked.connect(self._export_main_plot)
-        left_lay.addWidget(self.export_main)
 
         self.export_mean = PlotExportBox("Mean ± CI export", default_stem="freezing_curves_mean_ci")
         self.export_mean.btn_export.clicked.connect(self._export_mean_plot)
-        left_lay.addWidget(self.export_mean)
 
-        self.lbl_status = QLabel("Status: waiting")
+        self.lbl_status = ElidedLabel("Status: waiting")
         self.lbl_status.setWordWrap(True)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
@@ -4592,10 +5432,11 @@ class FreezingCurvesTab(QWidget):
             job_factory=self._fc_report_job,
             log_widget=self.log,
         )
-        left_lay.addWidget(self.report_box)
 
-        left_lay.addWidget(self.lbl_status)
-        left_lay.addWidget(self.log, stretch=1)
+        left_lay.addWidget(CollapsibleSection("Plot style", [style_box]))
+        left_lay.addWidget(CollapsibleSection("Location shapes", [self.shape_group]))
+        left_lay.addWidget(CollapsibleSection("Export", [self.export_main, self.export_mean], keep_titles=True))
+        left_lay.addWidget(CollapsibleSection("Create Report (batch)", [self.report_box]))
         left_lay.addStretch(1)
 
         main_panel = QGroupBox("Freezing curves (nm vs Freezing.temperature)")
@@ -4613,14 +5454,14 @@ class FreezingCurvesTab(QWidget):
         mean_panel_lay.addWidget(self.mean_plot, stretch=1)
 
         right_scroll = _build_vertical_scroll_stack(
-            [main_panel, mean_panel, self.report_box.preview_card],
+            [main_panel, mean_panel, self._build_nm_at_temps_card(), self.report_box.preview_card],
             min_width=780,
             spacing=10,
             add_stretch=True,
         )
 
         left_panel_sticky = _build_sticky_left_panel(
-            run_row,
+            _build_run_header(run_row, self.pb_run, self.lbl_status, self.log, self, "Freezing Curves log"),
             left,
             min_width=360,
             max_width=520,
@@ -4632,6 +5473,200 @@ class FreezingCurvesTab(QWidget):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([390, 1230])
+
+    # ---- nm at selected temperatures (LOESS) ---------------------------------------
+
+    def _build_nm_at_temps_card(self) -> QGroupBox:
+        card = QGroupBox("nm at selected temperatures (LOESS)")
+        lay = QVBoxLayout(card)
+        lay.setSpacing(8)
+
+        info = QLabel(
+            "Same LOESS as nM10 / nM15 (span 0.1, 5–95% nm trim per sample, at least 10 points): "
+            "one fit per Sample and Size on all non-control curves of the loaded table, pooled over "
+            "dilutions. The filters of this tab are not applied. A temperature outside the measured "
+            "range of a sample gives an empty cell. After Compute, the temperatures are also offered "
+            "as responses in Boxplots and Correlations."
+        )
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Temperatures (°C)"))
+        self.in_nmt_temps = QLineEdit("-10, -15")
+        self.in_nmt_temps.setPlaceholderText("e.g. -10, -12.5, -20")
+        self.in_nmt_temps.returnPressed.connect(self._run_nm_at_temps)
+        row.addWidget(self.in_nmt_temps, stretch=1)
+        self.btn_nmt_compute = QPushButton("Compute")
+        self.btn_nmt_compute.clicked.connect(self._run_nm_at_temps)
+        row.addWidget(self.btn_nmt_compute)
+        self.btn_nmt_export = QPushButton("Export CSV")
+        self.btn_nmt_export.setEnabled(False)
+        self.btn_nmt_export.clicked.connect(self._export_nm_at_temps)
+        row.addWidget(self.btn_nmt_export)
+        lay.addLayout(row)
+
+        self.lbl_nmt_status = QLabel("Status: enter temperatures and press Compute.")
+        self.lbl_nmt_status.setWordWrap(True)
+        lay.addWidget(self.lbl_nmt_status)
+
+        self.tbl_nmt = QTableWidget()
+        self.tbl_nmt.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_nmt.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_nmt.setMinimumHeight(220)
+        self.tbl_nmt.verticalHeader().setVisible(False)
+        lay.addWidget(self.tbl_nmt)
+        return card
+
+    def _nmt_running(self) -> bool:
+        return self._nmt_thread is not None and self._nmt_thread.isRunning()
+
+    def _clear_nm_at_temps(self, status: str) -> None:
+        self._nmt_table = None
+        self._nmt_temps = []
+        self.tbl_nmt.clear()
+        self.tbl_nmt.setRowCount(0)
+        self.tbl_nmt.setColumnCount(0)
+        self.btn_nmt_export.setEnabled(False)
+        self.lbl_nmt_status.setText(status)
+
+    def _stop_nm_at_temps_worker(self) -> None:
+        try:
+            if self._nmt_worker is not None:
+                self._nmt_worker.request_cancel()
+        except Exception:
+            pass
+        _stop_qthread(self._nmt_thread)
+        self._nmt_worker = None
+        self._nmt_thread = None
+
+    def _run_nm_at_temps(self) -> None:
+        if self._nmt_running():
+            return
+        table = self._active_curves_table()
+        if table is None:
+            QMessageBox.warning(self, "Missing input", "Load curves first.")
+            return
+        try:
+            temps = parse_temperature_list(self.in_nmt_temps.text())
+            if not temps:
+                raise ValueError("Enter at least one temperature, e.g. -10, -15, -20.")
+        except ValueError as exc:
+            self.lbl_nmt_status.setText(f"Status: ERROR | {exc}")
+            return
+
+        self.btn_nmt_compute.setEnabled(False)
+        self.btn_nmt_export.setEnabled(False)
+        self.lbl_nmt_status.setText("Status: RUNNING | fitting LOESS...")
+        self.log.append(f"[nm@T] started | temperatures={temps}")
+
+        thread = QThread(self)
+        worker = LongTaskWorker(
+            _compute_nm_at_temps_payload,
+            kwargs=dict(curves_df=table.df.copy(), temps=list(temps)),
+            progress_kwarg="progress_callback",
+            cancel_kwarg="cancel_requested",
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(self._on_nmt_succeeded)
+        worker.failed.connect(self._on_nmt_failed)
+        worker.cancelled.connect(self._on_nmt_failed)
+        worker.succeeded.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        worker.cancelled.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._on_nmt_thread_finished)
+        self._nmt_thread = thread
+        self._nmt_worker = worker
+        thread.start()
+
+    def _on_nmt_succeeded(self, payload: object) -> None:
+        if self.sender() is not self._nmt_worker:
+            return
+        try:
+            if not isinstance(payload, dict) or not isinstance(payload.get("table"), pd.DataFrame):
+                raise ValueError("Invalid nm at temperatures payload.")
+            table = payload["table"]
+            metrics = [str(m) for m in payload.get("metrics", [])]
+            temps = [float(t) for t in payload.get("temps", [])]
+            self._nmt_table = table
+            self._nmt_temps = temps
+            self._render_nm_at_temps(table, metrics, temps)
+            self.btn_nmt_export.setEnabled(len(table) > 0)
+            status = str(payload.get("status") or "")
+            self.lbl_nmt_status.setText(f"Status: OK | {status}")
+            self.log.append(f"[nm@T] {status}")
+            self.state.set_nm_target_temps(temps)
+        except Exception as exc:
+            self._on_nmt_failed(str(exc))
+
+    def _on_nmt_failed(self, msg: str) -> None:
+        txt = str(msg or "Unknown error.")
+        self._clear_nm_at_temps(f"Status: ERROR | {txt}")
+        self.log.append(f"[nm@T] ERROR: {txt}")
+
+    def _on_nmt_thread_finished(self) -> None:
+        self._nmt_worker = None
+        self._nmt_thread = None
+        self.btn_nmt_compute.setEnabled(self._active_curves_table() is not None)
+
+    def _render_nm_at_temps(self, table: pd.DataFrame, metrics: list[str], temps: list[float]) -> None:
+        _, units = _split_axis_label_units(self.state.nm_axis_label)
+        sup = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+        units = re.sub(r"\^(-?\d+)", lambda m: m.group(1).translate(sup), units)
+        unit_txt = f" ({units})" if units else ""
+        headers = ["Sample", "Size", "Location", "n points"] + [f"nm at {t:g} °C{unit_txt}" for t in temps]
+        cols = ["Sample", "Size", "Location", "n_points"] + metrics
+        self.tbl_nmt.setUpdatesEnabled(False)
+        try:
+            self.tbl_nmt.clear()
+            self.tbl_nmt.setRowCount(len(table))
+            self.tbl_nmt.setColumnCount(len(cols))
+            self.tbl_nmt.setHorizontalHeaderLabels(headers)
+            for r in range(len(table)):
+                for c, col in enumerate(cols):
+                    v = table.iloc[r][col]
+                    if col in metrics:
+                        fv = pd.to_numeric(pd.Series([v]), errors="coerce").iloc[0]
+                        txt = "" if not np.isfinite(fv) else f"{fv:.4g}"
+                        item = QTableWidgetItem(txt)
+                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    else:
+                        item = QTableWidgetItem("" if pd.isna(v) else str(v))
+                    self.tbl_nmt.setItem(r, c, item)
+            self.tbl_nmt.resizeColumnsToContents()
+        finally:
+            self.tbl_nmt.setUpdatesEnabled(True)
+
+    def _export_nm_at_temps(self) -> None:
+        table = self._nmt_table
+        if table is None or len(table) == 0:
+            return
+        default_name = f"nm_at_T_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        target, _ = QFileDialog.getSaveFileName(self, "Save nm at selected temperatures", default_name, "CSV files (*.csv)")
+        if not target:
+            return
+        out = table.copy()
+        rename = {nm_metric_name_for_temp(t): f"nm_at_{t:g}C" for t in self._nmt_temps}
+        out = out.rename(columns=rename)
+        out["units"] = _split_axis_label_units(self.state.nm_axis_label)[1]
+        out["method"] = "LOESS span=0.1, 5-95% nm trim per sample, min 10 points, pooled dilutions"
+        try:
+            out.to_csv(target, index=False)
+            self.log.append(f"[nm@T] exported {len(out)} rows -> {target}")
+            self.lbl_nmt_status.setText(f"Status: exported {len(out)} rows to {Path(target).name}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+
+    def nm_at_temps_session_state(self) -> dict[str, Any]:
+        return {"temps_text": str(self.in_nmt_temps.text())}
+
+    def restore_nm_at_temps_session_state(self, payload: dict[str, Any]) -> None:
+        txt = str((payload or {}).get("temps_text") or "").strip()
+        if txt:
+            self.in_nmt_temps.setText(txt)
 
     def _shape_symbol_options(self) -> list[tuple[str, str]]:
         return [
@@ -4664,7 +5699,8 @@ class FreezingCurvesTab(QWidget):
             cb.setCurrentIndex(idx if idx >= 0 else 0)
             self.shape_form.addRow(str(loc), cb)
             self._shape_boxes[str(loc)] = cb
-        self.shape_group.setVisible(len(locations) > 0)
+        self.shape_group.setVisible(len(locations) > 0 and has_real_values(locations, NO_LOCATION))
+        protect_value_widgets(self.shape_group)
 
     def _current_location_shape_map(self, locations: list[str]) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -4722,12 +5758,19 @@ class FreezingCurvesTab(QWidget):
             _stop_qthread(self._fc_thread)
             self._fc_worker = None
             self._fc_thread = None
+        if self._nmt_running():
+            self._stop_nm_at_temps_worker()
+        if self._nmt_table is not None or self.tbl_nmt.rowCount() > 0:
+            self._clear_nm_at_temps("Status: data changed, press Compute again.")
         table = self._active_curves_table()
+        self.btn_nmt_compute.setEnabled(table is not None and not self._nmt_running())
         if table is None:
             self.lbl_source.setText("Source: none (load curves first)")
             self.size_box.set_items([], select_all=False)
             self.dil_box.set_items([], select_all=False)
             self.loc_box.set_items([], select_all=False)
+            _show_optional_filter(self.loc_box, [], NO_LOCATION)
+            _show_optional_filter(self.size_box, [], NO_SIZE)
             self._refresh_location_shape_controls([])
             self.report_box.set_samples([])
             self.lbl_missing.setText("")
@@ -4752,8 +5795,10 @@ class FreezingCurvesTab(QWidget):
 
         opts = available_fc_options(table.df)
         self.size_box.set_items(opts.get("sizes", []), select_all=True)
+        _show_optional_filter(self.size_box, opts.get("sizes", []), NO_SIZE)
         self.dil_box.set_items(opts.get("dilutions", []), select_all=True)
         self.loc_box.set_items(opts.get("locations", []), select_all=True)
+        _show_optional_filter(self.loc_box, opts.get("locations", []), NO_LOCATION)
         self._refresh_location_shape_controls(self.loc_box.selected_values())
         samples = []
         if "Sample" in table.df.columns:
@@ -4960,7 +6005,7 @@ class FreezingCurvesTab(QWidget):
                 continue
             for loc, gg in g.groupby("Location", sort=False):
                 sym = symbol_map.get(str(loc), "circle")
-                name = str(col_key) if color_by == "Location" else f"{col_key} | {loc}"
+                name = str(col_key) if (color_by == "Location" or str(loc) == NO_LOCATION) else f"{col_key} | {loc}"
                 fig.add_trace(
                     go.Scattergl(
                         x=gg["Freezing.temperature"],
@@ -5168,6 +6213,7 @@ class FreezingCurvesTab(QWidget):
         self._fc_worker = None
         self._fc_thread = None
         self._set_fc_busy(False)
+        self._stop_nm_at_temps_worker()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._shutdown_background_threads()
@@ -5236,9 +6282,16 @@ class CompareSamplesTab(QWidget):
         left_lay.addWidget(self.size_box)
         left_lay.addWidget(self.dil_box)
 
+        self.chk_show_control = QCheckBox("Show control points")
+        self.chk_show_control.setChecked(True)
+        self.chk_show_control.setToolTip(
+            "Draw the selected control samples (e.g. MilliQ blanks) too. Off: controls are left out, "
+            "as in earlier versions."
+        )
+        left_lay.addWidget(self.chk_show_control)
+
         self.shape_group = QGroupBox("Sample shapes")
         self.shape_form = QFormLayout(self.shape_group)
-        left_lay.addWidget(self.shape_group)
 
         style_box = QGroupBox("Plot style")
         style_lay = QFormLayout(style_box)
@@ -5281,24 +6334,22 @@ class CompareSamplesTab(QWidget):
         style_lay.addRow("Main title", self.in_plot_title)
         self.in_plot_subtitle = QLineEdit("")
         style_lay.addRow("Main subtitle", self.in_plot_subtitle)
-        left_lay.addWidget(style_box)
 
         self.pb_run = QProgressBar()
         self.pb_run.setRange(0, 100)
         self.pb_run.setValue(0)
-        left_lay.addWidget(self.pb_run)
 
         self.export_plot = PlotExportBox("Compare plot export", default_stem="compare_samples_fc")
         self.export_plot.btn_export.clicked.connect(self._export_plot)
-        left_lay.addWidget(self.export_plot)
 
-        self.lbl_status = QLabel("Status: waiting")
+        self.lbl_status = ElidedLabel("Status: waiting")
         self.lbl_status.setWordWrap(True)
-        left_lay.addWidget(self.lbl_status)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        left_lay.addWidget(self.log, stretch=1)
+        left_lay.addWidget(CollapsibleSection("Plot style", [style_box]))
+        left_lay.addWidget(CollapsibleSection("Sample shapes", [self.shape_group]))
+        left_lay.addWidget(CollapsibleSection("Export", [self.export_plot]))
         left_lay.addStretch(1)
 
         plot_panel = QGroupBox("Compare Samples FC (nm vs Freezing.temperature)")
@@ -5316,7 +6367,7 @@ class CompareSamplesTab(QWidget):
         )
 
         left_panel_sticky = _build_sticky_left_panel(
-            run_row,
+            _build_run_header(run_row, self.pb_run, self.lbl_status, self.log, self, "Compare Samples FC log"),
             left,
             min_width=360,
             max_width=520,
@@ -5362,6 +6413,7 @@ class CompareSamplesTab(QWidget):
             self._shape_boxes[str(sample)] = cb
 
         self.shape_group.setVisible(len(samples) > 0)
+        protect_value_widgets(self.shape_group)
 
     def _current_sample_shape_map(self, samples: list[str]) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -5445,6 +6497,7 @@ class CompareSamplesTab(QWidget):
         opts = available_cmp_options(table.df)
         self.sample_box.set_items(opts.get("samples", []), select_all=False)
         self.size_box.set_items(opts.get("sizes", []), select_all=True)
+        _show_optional_filter(self.size_box, opts.get("sizes", []), NO_SIZE)
         self.dil_box.set_items(opts.get("dilutions", []), select_all=True)
         self._refresh_sample_shape_controls(self.sample_box.selected_values())
 
@@ -5464,6 +6517,7 @@ class CompareSamplesTab(QWidget):
             selected_samples=selected_samples,
             selected_sizes=selected_sizes,
             selected_dilutions=selected_dils,
+            show_control=bool(self.chk_show_control.isChecked()),
         )
         kwargs = dict(curves_df=table.df.copy(), filter_dict=flt_dict)
 
@@ -5578,40 +6632,56 @@ class CompareSamplesTab(QWidget):
         border_w = float(self.sl_point_border.value()) / 100.0
         show_grid = bool(self.chk_grid.isChecked())
 
+        has_ctrl_col = "Control_norm" in points.columns
         for level in color_levels:
             g = points[points[color_by].astype(str) == str(level)]
-            for sample, gg in g.groupby("Sample", sort=False):
-                if len(gg) == 0:
-                    continue
-                name = str(level) if color_by == "Sample" else f"{level} | {sample}"
-                fig.add_trace(
-                    go.Scattergl(
-                        x=gg["Freezing.temperature"],
-                        y=gg["nm"],
-                        mode="markers",
-                        name=name,
-                        marker=dict(
-                            color=color_map.get(str(level), palette[0]),
-                            symbol=sample_symbol.get(str(sample), "circle"),
-                            size=point_size,
-                            opacity=0.82,
-                            line=dict(color="#111827", width=border_w),
-                        ),
-                        customdata=np.stack(
-                            [
-                                gg["Sample"].astype(str).to_numpy(),
-                                gg["Size"].astype(str).to_numpy(),
-                                gg["Dilution.plot"].astype(str).to_numpy(),
-                                gg["Location"].astype(str).to_numpy(),
-                            ],
-                            axis=1,
-                        ),
-                        hovertemplate=(
-                            "Sample=%{customdata[0]}<br>Size=%{customdata[1]}<br>Dilution=%{customdata[2]}<br>"
-                            "Location=%{customdata[3]}<br>nm=%{y:.3g}<br>T=%{x:.2f}°C<extra></extra>"
-                        ),
-                    )
+            for sample, gs in g.groupby("Sample", sort=False):
+                # Control rows (only present when "Show control points" is on) are
+                # drawn as their own trace, as in Frozen Fraction: same colour,
+                # open-square symbol, "(control)" in the legend.
+                parts = (
+                    [(c, gs[gs["Control_norm"].astype(str) == c]) for c in ("No", "Yes")]
+                    if has_ctrl_col
+                    else [("No", gs)]
                 )
+                for ctrl, gg in parts:
+                    if len(gg) == 0:
+                        continue
+                    name = str(level) if color_by == "Sample" else f"{level} | {sample}"
+                    if ctrl == "Yes":
+                        name += " (control)"
+                    fig.add_trace(
+                        go.Scattergl(
+                            x=gg["Freezing.temperature"],
+                            y=gg["nm"],
+                            mode="markers",
+                            name=name,
+                            marker=dict(
+                                color=color_map.get(str(level), palette[0]),
+                                symbol=(
+                                    "square-open" if ctrl == "Yes" else sample_symbol.get(str(sample), "circle")
+                                ),
+                                size=point_size,
+                                opacity=0.82,
+                                line=dict(color="#111827", width=border_w),
+                            ),
+                            customdata=np.stack(
+                                [
+                                    gg["Sample"].astype(str).to_numpy(),
+                                    gg["Size"].astype(str).to_numpy(),
+                                    gg["Dilution.plot"].astype(str).to_numpy(),
+                                    gg["Location"].astype(str).to_numpy(),
+                                ],
+                                axis=1,
+                            ),
+                            hovertemplate=(
+                                "Sample=%{customdata[0]}"
+                                + (" (control)" if ctrl == "Yes" else "")
+                                + "<br>Size=%{customdata[1]}<br>Dilution=%{customdata[2]}<br>"
+                                "Location=%{customdata[3]}<br>nm=%{y:.3g}<br>T=%{x:.2f}°C<extra></extra>"
+                            ),
+                        )
+                    )
 
         _style_axes(fig, x_title="Temperature (°C)", y_title=y_title, y_type="log")
         fig.update_xaxes(showgrid=show_grid)
@@ -5793,18 +6863,15 @@ class FrozenFractionTab(QWidget):
         style_lay.addRow("Main title", self.in_plot_title)
         self.in_plot_subtitle = QLineEdit("")
         style_lay.addRow("Main subtitle", self.in_plot_subtitle)
-        left_lay.addWidget(style_box)
 
         self.pb_run = QProgressBar()
         self.pb_run.setRange(0, 100)
         self.pb_run.setValue(0)
-        left_lay.addWidget(self.pb_run)
 
         self.export_plot = PlotExportBox("Frozen Fraction export", default_stem="frozen_fraction")
         self.export_plot.btn_export.clicked.connect(self._export_plot)
-        left_lay.addWidget(self.export_plot)
 
-        self.lbl_status = QLabel("Status: waiting")
+        self.lbl_status = ElidedLabel("Status: waiting")
         self.lbl_status.setWordWrap(True)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
@@ -5817,10 +6884,10 @@ class FrozenFractionTab(QWidget):
             job_factory=self._ff_report_job,
             log_widget=self.log,
         )
-        left_lay.addWidget(self.report_box)
 
-        left_lay.addWidget(self.lbl_status)
-        left_lay.addWidget(self.log, stretch=1)
+        left_lay.addWidget(CollapsibleSection("Plot style", [style_box]))
+        left_lay.addWidget(CollapsibleSection("Export", [self.export_plot]))
+        left_lay.addWidget(CollapsibleSection("Create Report (batch)", [self.report_box]))
         left_lay.addStretch(1)
 
         plot_panel = QGroupBox("Frozen Fraction (FF vs Freezing.temperature)")
@@ -5840,7 +6907,7 @@ class FrozenFractionTab(QWidget):
         )
 
         left_panel_sticky = _build_sticky_left_panel(
-            run_row,
+            _build_run_header(run_row, self.pb_run, self.lbl_status, self.log, self, "Frozen Fraction log"),
             left,
             min_width=360,
             max_width=520,
@@ -5922,6 +6989,7 @@ class FrozenFractionTab(QWidget):
         self.sample_box.set_items(samples_all, select_all=False)
         self.sample_box.set_selected_values(samples_all[:1])
         self.size_box.set_items(opts.get("sizes", []), select_all=True)
+        _show_optional_filter(self.size_box, opts.get("sizes", []), NO_SIZE)
         self.dil_box.set_items(opts.get("dilutions", []), select_all=True)
         self.report_box.set_samples(opts.get("samples", []))
 
@@ -6498,6 +7566,7 @@ class KneepointSampleEditorDialog(QDialog):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         self._allow_early_close = False
+        protect_value_widgets(self)
 
     def reject(self) -> None:  # type: ignore[override]
         # Ignore implicit reject paths; close only via explicit Cancel/Apply.
@@ -6636,6 +7705,21 @@ class KneepointSampleEditorDialog(QDialog):
         return self._last_payload
 
 
+
+def _sizes_by_sample(df: pd.DataFrame) -> dict[str, list[str]]:
+    """Sizes present for each sample (same text normalization as the Kneepoint
+    option lists)."""
+    if not isinstance(df, pd.DataFrame) or "Sample" not in df.columns or "Size" not in df.columns:
+        return {}
+    d = pd.DataFrame(
+        {
+            "Sample": df["Sample"].astype(str).str.strip(),
+            "Size": df["Size"].astype(str).str.strip(),
+        }
+    )
+    d = d[df["Sample"].notna() & df["Size"].notna() & (d["Sample"] != "") & (d["Size"] != "")]
+    return {str(k): sorted(v.unique().tolist()) for k, v in d.groupby("Sample")["Size"]}
+
 class KneepointTab(QWidget):
     REQUIRED_COLUMNS = [
         "Sample",
@@ -6699,7 +7783,7 @@ class KneepointTab(QWidget):
         self.lbl_missing.setWordWrap(True)
         left_lay.addWidget(self.lbl_missing)
 
-        run_row = QVBoxLayout()
+        run_row = QHBoxLayout()
         self.btn_run = QPushButton("Run Kneepoint")
         self.btn_run.clicked.connect(self._run_kp)
         run_row.addWidget(self.btn_run)
@@ -6719,6 +7803,11 @@ class KneepointTab(QWidget):
         form_top.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         form_top.addRow("Sample", self.cb_sample)
         form_top.addRow("Size", self.cb_size)
+        self._kp_form_top = form_top
+        # Sizes present for each sample, so a sample is never paired with a Size
+        # it does not have (that combination gives 0 points).
+        self._kp_sizes_by_sample: dict[str, list[str]] = {}
+        self.cb_sample.currentIndexChanged.connect(self._align_kp_size_to_sample)
         sel_lay.addLayout(form_top)
 
         self.dil_box = ChipMultiSelect("Dilution.factor")
@@ -6784,10 +7873,8 @@ class KneepointTab(QWidget):
 
         self.chk_grid = QCheckBox("Show grid")
         self.chk_grid.setChecked(True)
-        left_lay.addWidget(self.chk_grid)
         self.chk_show_breakpoints = QCheckBox("Show piecewise segments (breakpoints)")
         self.chk_show_breakpoints.setChecked(True)
-        left_lay.addWidget(self.chk_show_breakpoints)
         self.chk_grid.toggled.connect(self._refresh_kp_plot_from_last)
         self.chk_show_breakpoints.toggled.connect(self._refresh_kp_plot_from_last)
 
@@ -6811,16 +7898,13 @@ class KneepointTab(QWidget):
         self.cb_tick_style.addItem("Scientific", "scientific")
         self.cb_tick_style.addItem("Minimal", "minimal")
         style_lay.addRow("Y-axis tick style", self.cb_tick_style)
-        left_lay.addWidget(style_box)
 
         self.pb_run = QProgressBar()
         self.pb_run.setRange(0, 100)
         self.pb_run.setValue(0)
-        left_lay.addWidget(self.pb_run)
 
         self.export_plot = PlotExportBox("Kneepoint plot export", default_stem="kneepoint")
         self.export_plot.btn_export.clicked.connect(self._export_plot)
-        left_lay.addWidget(self.export_plot)
 
         report_box = QGroupBox("Create Report (batch)")
         report_lay = QVBoxLayout(report_box)
@@ -6900,17 +7984,17 @@ class KneepointTab(QWidget):
         self.kp_report_artifacts.setMinimumHeight(120)
         self.kp_report_artifacts.setPlainText("No report generated yet.")
         report_lay.addWidget(self.kp_report_artifacts)
-        left_lay.addWidget(report_box)
         if self._test_mode:
             report_box.setVisible(False)
 
-        self.lbl_status = QLabel("Status: waiting")
+        self.lbl_status = ElidedLabel("Status: waiting")
         self.lbl_status.setWordWrap(True)
-        left_lay.addWidget(self.lbl_status)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        left_lay.addWidget(self.log, stretch=1)
+        left_lay.addWidget(CollapsibleSection("Plot style", [self.chk_grid, self.chk_show_breakpoints, style_box]))
+        left_lay.addWidget(CollapsibleSection("Export", [self.export_plot]))
+        left_lay.addWidget(CollapsibleSection("Create Report (batch)", [report_box]))
         left_lay.addStretch(1)
 
         plot_panel = QGroupBox("Kneepoint plot (spline + points)")
@@ -6967,7 +8051,7 @@ class KneepointTab(QWidget):
         right_scroll.setMinimumWidth(760)
 
         left_panel_sticky = _build_sticky_left_panel(
-            run_row,
+            _build_run_header(run_row, self.pb_run, self.lbl_status, self.log, self, "Kneepoint log"),
             left,
             min_width=452,
             max_width=620,
@@ -7194,6 +8278,7 @@ class KneepointTab(QWidget):
         if table is None:
             self.lbl_source.setText("Source: none (load curves first)")
             self.lbl_missing.setText("")
+            self._kp_sizes_by_sample = {}
             self.cb_sample.clear()
             self.cb_size.clear()
             self.dil_box.set_items([], select_all=False)
@@ -7234,12 +8319,15 @@ class KneepointTab(QWidget):
         self._refresh_kp_temp_bounds(table.df)
 
         opts = available_kp_options(table.df)
+        self._kp_sizes_by_sample = _sizes_by_sample(table.df)
         old_sample = self.cb_sample.currentText().strip()
         old_size = self.cb_size.currentText().strip()
         self.cb_sample.clear()
         self.cb_sample.addItems(opts.get("samples", []))
         self.cb_size.clear()
         self.cb_size.addItems(opts.get("sizes", []))
+        sizes_kp = list(opts.get("sizes", []))
+        self._kp_form_top.setRowVisible(self.cb_size, (not sizes_kp) or has_real_values(sizes_kp, NO_SIZE))
         if old_sample:
             idx = self.cb_sample.findText(old_sample)
             if idx >= 0:
@@ -7248,8 +8336,23 @@ class KneepointTab(QWidget):
             idx = self.cb_size.findText(old_size)
             if idx >= 0:
                 self.cb_size.setCurrentIndex(idx)
+        self._align_kp_size_to_sample()
         self.dil_box.set_items(opts.get("dilutions", []), select_all=True)
         self._refresh_kp_report_samples(opts.get("samples", []))
+
+    def _align_kp_size_to_sample(self, *_args: Any) -> None:
+        """Keep the Size if the selected sample has it; otherwise switch to the
+        first Size that sample has. The Size list itself is not changed."""
+        sample = self.cb_sample.currentText().strip()
+        sizes = self._kp_sizes_by_sample.get(sample, [])
+        current = self.cb_size.currentText().strip()
+        if not sample or not sizes or current in sizes:
+            return
+        for i in range(self.cb_size.count()):
+            if self.cb_size.itemText(i).strip() in sizes:
+                self.cb_size.setCurrentIndex(i)
+                self.log.append(f"[kp] Size set to '{self.cb_size.itemText(i)}': sample '{sample}' has no '{current}'.")
+                return
 
     def _refresh_kp_report_samples(self, samples: list[str]) -> None:
         old = {it.text() for it in self.kp_report_samples.selectedItems()}
@@ -8470,6 +9573,9 @@ class BoxplotsTab(QWidget):
         self.state.curves_standardized_changed.connect(self._on_state_changed)
         self.state.metadata_changed.connect(self._on_state_changed)
         self.state.nm_axis_label_changed.connect(self._on_nm_axis_label_changed)
+        self.state.nm_target_temps_changed.connect(
+            lambda: _sync_nm_metric_combo(self.cb_y, self.state.nm_target_temps)
+        )
         self._on_state_changed()
 
     def _active_curves_table(self) -> LoadedTable | None:
@@ -8481,7 +9587,7 @@ class BoxplotsTab(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
-        _add_page_header(root, "Boxplots", "Distribution of nM10 / nM15 across the selected grouping")
+        _add_page_header(root, "Boxplots", "Distribution of nM10 / nM15 (or nm at selected temperatures) across the selected grouping")
 
         splitter = QSplitter(Qt.Horizontal)
         root.addWidget(splitter, stretch=1)
@@ -8509,11 +9615,13 @@ class BoxplotsTab(QWidget):
         form = QFormLayout(sel_box)
         self.cb_y = QComboBox()
         self.cb_y.addItems(["nM10", "nM15"])
+        _sync_nm_metric_combo(self.cb_y, self.state.nm_target_temps)
         form.addRow("Response (y)", self.cb_y)
 
         self.cb_size = QComboBox()
         self.cb_size.addItems(["b_5_m", "b_02_m"])
         form.addRow("Size", self.cb_size)
+        self._box_form = form
 
         self.cb_group = QComboBox()
         form.addRow("Group by", self.cb_group)
@@ -8586,24 +9694,21 @@ class BoxplotsTab(QWidget):
         style_form.addRow("Main title", self.in_plot_title)
         self.in_plot_subtitle = QLineEdit("")
         style_form.addRow("Main subtitle", self.in_plot_subtitle)
-        left_lay.addWidget(style_box)
 
         self.pb_run = QProgressBar()
         self.pb_run.setRange(0, 100)
         self.pb_run.setValue(0)
-        left_lay.addWidget(self.pb_run)
 
         self.export_plot = PlotExportBox("Boxplot export", default_stem="boxplots")
         self.export_plot.btn_export.clicked.connect(self._export_plot)
-        left_lay.addWidget(self.export_plot)
 
-        self.lbl_status = QLabel("Status: waiting")
+        self.lbl_status = ElidedLabel("Status: waiting")
         self.lbl_status.setWordWrap(True)
-        left_lay.addWidget(self.lbl_status)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        left_lay.addWidget(self.log, stretch=1)
+        left_lay.addWidget(CollapsibleSection("Plot style", [style_box]))
+        left_lay.addWidget(CollapsibleSection("Export", [self.export_plot]))
         left_lay.addStretch(1)
 
         plot_panel = QGroupBox("Boxplots (nM10 / nM15)")
@@ -8621,7 +9726,7 @@ class BoxplotsTab(QWidget):
         )
 
         left_panel_sticky = _build_sticky_left_panel(
-            run_row,
+            _build_run_header(run_row, self.pb_run, self.lbl_status, self.log, self, "Boxplots log"),
             left,
             min_width=360,
             max_width=540,
@@ -8641,7 +9746,9 @@ class BoxplotsTab(QWidget):
             raise ValueError("Curves not loaded.")
         if meta is None:
             raise ValueError("Metadata not loaded.")
-        return _compute_metadata_with_nm_serialized(curves.df, meta.df, span=0.1, min_points=10)
+        return _compute_metadata_with_nm_serialized(
+            curves.df, meta.df, span=0.1, min_points=10, custom_temps=list(self.state.nm_target_temps)
+        )
 
     def _shape_symbol_options(self) -> list[tuple[str, str]]:
         return [
@@ -8671,6 +9778,7 @@ class BoxplotsTab(QWidget):
             self.shape_form.addRow(str(loc), cb)
             self._shape_boxes[str(loc)] = cb
         self.shape_group.setVisible(len(locations) > 0)
+        protect_value_widgets(self.shape_group)
 
     def _current_location_shape_map(self, loc_levels: list[str]) -> dict[str, str]:
         options = self._shape_symbol_options()
@@ -8782,6 +9890,7 @@ class BoxplotsTab(QWidget):
             has_sample = bool(payload.get("has_sample"))
             nm_status = str(payload.get("nm_status") or "")
             mode = str(payload.get("mode") or "metadata_with_nm")
+            self._set_box_size_choices(list(payload.get("curve_sizes") or []))
             old = self.cb_group.currentText().strip()
             self.cb_group.clear()
             self.cb_group.addItems(groups)
@@ -8808,6 +9917,27 @@ class BoxplotsTab(QWidget):
             self.lbl_status.setText(f"Status: ERROR | {exc}")
         finally:
             self._set_box_busy(False)
+
+    def _set_box_size_choices(self, curve_sizes: list[str]) -> None:
+        """b_5_m / b_02_m as before; '(no size)' (nM10 without suffix) when some
+        samples have no size fraction; only '(no size)', with the row hidden,
+        when no sample has one."""
+        old = self.cb_size.currentText().strip()
+        has_no_size = NO_SIZE in curve_sizes
+        only_no_size = bool(curve_sizes) and not has_real_values(curve_sizes, NO_SIZE)
+        if only_no_size:
+            items = [NO_SIZE]
+        else:
+            items = ["b_5_m", "b_02_m"] + ([NO_SIZE] if has_no_size else [])
+        self.cb_size.blockSignals(True)
+        try:
+            self.cb_size.clear()
+            self.cb_size.addItems(items)
+            idx = self.cb_size.findText(old) if old else -1
+            self.cb_size.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self.cb_size.blockSignals(False)
+        self._box_form.setRowVisible(self.cb_size, not only_no_size)
 
     def _on_box_state_failed(self, msg: str) -> None:
         if self.sender() is not self._box_state_worker:
@@ -8955,7 +10085,12 @@ class BoxplotsTab(QWidget):
             scale=str(self.cb_scale.currentText() or "log10"),
             show_points=self.chk_points.isChecked(),
         )
-        kwargs = dict(curves_df=curves.df.copy(), metadata_df=meta.df.copy(), cfg_dict=cfg_dict)
+        kwargs = dict(
+            curves_df=curves.df.copy(),
+            metadata_df=meta.df.copy(),
+            cfg_dict=cfg_dict,
+            custom_temps=list(self.state.nm_target_temps),
+        )
 
         self._set_box_busy(True)
         self.pb_run.setValue(0)
@@ -9021,6 +10156,7 @@ class BoxplotsTab(QWidget):
                     "scale": cfg.scale,
                     "show_points": cfg.show_points,
                 },
+                custom_temps=list(self.state.nm_target_temps),
             )
             self._apply_boxplot_payload(payload)
         except Exception as exc:
@@ -9169,6 +10305,9 @@ class CorrelationsTab(QWidget):
         self.state.curves_standardized_changed.connect(self._on_state_changed)
         self.state.metadata_changed.connect(self._on_state_changed)
         self.state.nm_axis_label_changed.connect(self._on_nm_axis_label_changed)
+        self.state.nm_target_temps_changed.connect(
+            lambda: _sync_nm_metric_combo(self.cb_y, self.state.nm_target_temps)
+        )
         self._on_state_changed()
 
     def _active_curves_table(self) -> LoadedTable | None:
@@ -9180,7 +10319,7 @@ class CorrelationsTab(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
-        _add_page_header(root, "Correlations", "Relationship between metadata variables and nM10 / nM15")
+        _add_page_header(root, "Correlations", "Relationship between metadata variables and nM10 / nM15 (or nm at selected temperatures)")
 
         splitter = QSplitter(Qt.Horizontal)
         root.addWidget(splitter, stretch=1)
@@ -9270,28 +10409,25 @@ class CorrelationsTab(QWidget):
 
         self.sp_cor_plot_height = SliderNumberInput(min_value=360, max_value=1200, value=560, decimals=0, step=20)
         style_form.addRow("Plot height", self.sp_cor_plot_height)
-        left_lay.addWidget(style_box)
 
         self.shape_group = QGroupBox("Location shapes")
         self.shape_form = QFormLayout(self.shape_group)
-        left_lay.addWidget(self.shape_group)
 
         self.pb_run = QProgressBar()
         self.pb_run.setRange(0, 100)
         self.pb_run.setValue(0)
-        left_lay.addWidget(self.pb_run)
 
         self.export_plot = PlotExportBox("Correlation export", default_stem="correlations")
         self.export_plot.btn_export.clicked.connect(self._export_plot)
-        left_lay.addWidget(self.export_plot)
 
-        self.lbl_status = QLabel("Status: waiting")
+        self.lbl_status = ElidedLabel("Status: waiting")
         self.lbl_status.setWordWrap(True)
-        left_lay.addWidget(self.lbl_status)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        left_lay.addWidget(self.log, stretch=1)
+        left_lay.addWidget(CollapsibleSection("Plot style", [style_box]))
+        left_lay.addWidget(CollapsibleSection("Location shapes", [self.shape_group]))
+        left_lay.addWidget(CollapsibleSection("Export", [self.export_plot]))
         left_lay.addStretch(1)
 
         plot_panel = QGroupBox("Correlation Analysis (nM10 / nM15)")
@@ -9309,7 +10445,7 @@ class CorrelationsTab(QWidget):
         )
 
         left_panel_sticky = _build_sticky_left_panel(
-            run_row,
+            _build_run_header(run_row, self.pb_run, self.lbl_status, self.log, self, "Correlations log"),
             left,
             min_width=360,
             max_width=540,
@@ -9354,6 +10490,7 @@ class CorrelationsTab(QWidget):
             self.shape_form.addRow(str(loc), cb)
             self._shape_boxes[str(loc)] = cb
         self.shape_group.setVisible(len(locations) > 0)
+        protect_value_widgets(self.shape_group)
 
     def _current_location_shape_map(self, loc_levels: list[str]) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -9379,7 +10516,9 @@ class CorrelationsTab(QWidget):
             raise ValueError("Curves not loaded.")
         if meta is None:
             raise ValueError("Metadata not loaded.")
-        return _compute_metadata_with_nm_serialized(curves.df, meta.df, span=0.1, min_points=10)
+        return _compute_metadata_with_nm_serialized(
+            curves.df, meta.df, span=0.1, min_points=10, custom_temps=list(self.state.nm_target_temps)
+        )
 
     def _on_state_changed(self) -> None:
         curves = self._active_curves_table()
@@ -9491,6 +10630,7 @@ class CorrelationsTab(QWidget):
             self.cb_x.addItems(opts.get("x", []))
             self.cb_y.clear()
             self.cb_y.addItems(opts.get("y", []))
+            _sync_nm_metric_combo(self.cb_y, self.state.nm_target_temps)
             if old_x:
                 ix = self.cb_x.findText(old_x)
                 if ix >= 0:
@@ -9657,7 +10797,12 @@ class CorrelationsTab(QWidget):
             y_choice=y_choice,
             selected_locations=self.loc_box.selected_values() or self.loc_box.values(),
         )
-        kwargs = dict(curves_df=curves.df.copy(), metadata_df=meta.df.copy(), cfg_dict=cfg_dict)
+        kwargs = dict(
+            curves_df=curves.df.copy(),
+            metadata_df=meta.df.copy(),
+            cfg_dict=cfg_dict,
+            custom_temps=list(self.state.nm_target_temps),
+        )
 
         self._set_cor_busy(True)
         self.pb_run.setValue(0)
@@ -9713,6 +10858,7 @@ class CorrelationsTab(QWidget):
                     "y_choice": cfg.y_choice,
                     "selected_locations": list(cfg.selected_locations),
                 },
+                custom_temps=list(self.state.nm_target_temps),
             )
             self._apply_correlation_payload(payload)
         except Exception as exc:
@@ -9739,9 +10885,29 @@ class CorrelationsTab(QWidget):
         title_prefix = str(self.in_title_prefix.text().strip() or "Correlation")
         title_text = f"{title_prefix}: {method} of {xvar} vs {y_choice}" if title_prefix else f"{method} of {xvar} vs {y_choice}"
 
-        if y_choice in ["nM10", "nM15"]:
-            col_b5 = "nM10_b5" if y_choice == "nM10" else "nM15_b5"
-            col_b02 = "nM10_b02" if y_choice == "nM10" else "nM15_b02"
+        def _col_has_data(col: str) -> bool:
+            if col not in d.columns:
+                return False
+            v = _coerce_numeric_series_relaxed(d[col]).to_numpy(dtype=float)
+            return bool(np.isfinite(v).any())
+
+        # Samples without a size fraction: metadata_nm writes nM10 / nM15 / nm(T)
+        # without a suffix. With no size-fractionated values at all, the plain
+        # single-panel plot below is used for that column.
+        no_size_panel = bool(
+            is_nm_temperature_metric(y_choice)
+            and _col_has_data(y_choice)
+            and (_col_has_data(f"{y_choice}_b5") or _col_has_data(f"{y_choice}_b02"))
+        )
+        size_panels = bool(
+            is_nm_temperature_metric(y_choice)
+            and (f"{y_choice}_b5" in d.columns or f"{y_choice}_b02" in d.columns)
+            and not (_col_has_data(y_choice) and not no_size_panel)
+        )
+        if size_panels:
+            # nM10 / nM15 and nm(T) at user temperatures: one panel per size fraction.
+            col_b5 = f"{y_choice}_b5"
+            col_b02 = f"{y_choice}_b02"
             parts = []
             if col_b5 in d.columns:
                 parts.append(
@@ -9767,6 +10933,18 @@ class CorrelationsTab(QWidget):
                         }
                     )
                 )
+            if no_size_panel:
+                parts.append(
+                    pd.DataFrame(
+                        {
+                            "x": d[xvar],
+                            "y": _coerce_numeric_series_relaxed(d[y_choice]),
+                            "Size": NO_SIZE,
+                            "Location": d["Location"].astype(str),
+                            "Sample": d["Sample"].astype(str),
+                        }
+                    )
+                )
             dat = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["x", "y", "Size", "Location", "Sample"])
             dat = dat.dropna(subset=["x", "y"]).copy()
             y_is_log = y_axis_mode != "linear"
@@ -9774,8 +10952,8 @@ class CorrelationsTab(QWidget):
             if y_is_log:
                 dat = dat[dat["y"] > 0].copy()
 
-            fig = make_subplots(rows=1, cols=2, subplot_titles=["b_5_m", "b_02_m"], shared_yaxes=True)
-            sizes_order = ["b_5_m", "b_02_m"]
+            sizes_order = ["b_5_m", "b_02_m"] + ([NO_SIZE] if no_size_panel else [])
+            fig = make_subplots(rows=1, cols=len(sizes_order), subplot_titles=sizes_order, shared_yaxes=True)
             for j, sz in enumerate(sizes_order, start=1):
                 sub = dat[dat["Size"] == sz]
                 if len(sub) == 0:
@@ -9859,10 +11037,13 @@ class CorrelationsTab(QWidget):
             y_title = _coerce_nm_axis_label(self.state.nm_axis_label)
             _style_axes(fig, x_title=xvar, y_title=y_title, y_type=("log" if y_is_log else "linear"))
             fig.update_xaxes(title_text=xvar, row=1, col=1, showgrid=show_grid)
-            fig.update_xaxes(title_text=xvar, row=1, col=2, showgrid=show_grid)
             fig.update_yaxes(title_text=_format_math_exponents(y_title), row=1, col=1, showgrid=show_grid)
-            fig.update_yaxes(showgrid=show_grid, row=1, col=2)
-            fig.update_yaxes(matches="y", row=1, col=2)
+            for j in range(2, len(sizes_order) + 1):
+                fig.update_xaxes(title_text=xvar, row=1, col=j, showgrid=show_grid)
+                # Y title only on the first panel: the axes are shared and a
+                # repeated title overlapped the neighbouring panel.
+                fig.update_yaxes(title_text="", showgrid=show_grid, row=1, col=j)
+                fig.update_yaxes(matches="y", row=1, col=j)
             _apply_plot_background(fig, str(self.cb_bg_mode.currentData() or "white"))
             _apply_y_tick_style(
                 fig,
@@ -10193,9 +11374,10 @@ class SettingsDialog(QDialog):
 
         self.chk_log_to_file.toggled.connect(self._sync_enable_state)
         self._load(current)
+        protect_value_widgets(self)
 
     def _load(self, current: dict[str, Any]) -> None:
-        builtin_theme = str(current.get("builtin_theme", "inaes_dark") or "inaes_dark")
+        builtin_theme = str(current.get("builtin_theme", "inaes_light") or "inaes_light")
         font_size = int(float(current.get("font_size", 13) or 13))
         compact = bool(current.get("compact", False))
         high_contrast = bool(current.get("high_contrast", False))
@@ -10356,7 +11538,8 @@ class MainWindow(QMainWindow):
         tabs.tabBar().setElideMode(Qt.ElideRight)
         self.tab_data_upload = DataUploadTab(self.state)
         tabs.addTab(self.tab_data_upload, "Data Upload and nM")
-        tabs.addTab(FreezingCurvesTab(self.state), "Freezing Curves")
+        self.tab_freezing_curves = FreezingCurvesTab(self.state)
+        tabs.addTab(self.tab_freezing_curves, "Freezing Curves")
         tabs.addTab(CompareSamplesTab(self.state), "Compare Samples FC")
         tabs.addTab(FrozenFractionTab(self.state), "Frozen Fraction")
         tabs.addTab(KneepointTab(self.state, test_mode=False), "Kneepoint")
@@ -10392,6 +11575,10 @@ class MainWindow(QMainWindow):
         self._apply_global_geometry_tuning()
         self._apply_splitter_size_hints()
         self._hook_tab_logs()
+        # Mouse wheel / trackpad scrolling must never change a value by accident.
+        # Re-applied on tab switches to cover controls created after startup.
+        protect_value_widgets(self)
+        self.tabs.currentChanged.connect(lambda _idx: protect_value_widgets(self))
 
     def _apply_screen_based_window_geometry(self) -> None:
         # QScreen-based startup sizing: adapt to real desktop work area.
@@ -10438,7 +11625,8 @@ class MainWindow(QMainWindow):
     def _default_ui_settings() -> dict[str, Any]:
         return {
             "engine": "inaes",
-            "builtin_theme": "inaes_dark",
+            "builtin_theme": "inaes_light",
+            "theme_default_version": UI_THEME_DEFAULT_VERSION,
             "qt_theme": "",
             "font_size": 13,
             "compact": False,
@@ -10465,10 +11653,11 @@ class MainWindow(QMainWindow):
         if isinstance(raw, dict):
             out.update(raw)
         out["engine"] = "inaes"
-        builtin_theme = str(out.get("builtin_theme", "inaes_dark") or "inaes_dark").strip().lower()
+        builtin_theme = str(out.get("builtin_theme", "inaes_light") or "inaes_light").strip().lower()
         if builtin_theme not in {"inaes_dark", "inaes_light"}:
-            builtin_theme = "inaes_dark"
+            builtin_theme = "inaes_light"
         out["builtin_theme"] = builtin_theme
+        out["theme_default_version"] = UI_THEME_DEFAULT_VERSION
         out["qt_theme"] = ""
         try:
             out["font_size"] = int(max(10, min(18, int(float(out.get("font_size", 13))))))
@@ -10518,7 +11707,7 @@ class MainWindow(QMainWindow):
         if not isinstance(app, QApplication):
             return
         _set_runtime_plotly_profile(str(self._ui_settings.get("performance_profile", "balanced")))
-        _set_runtime_builtin_theme(str(self._ui_settings.get("builtin_theme", "inaes_dark")))
+        _set_runtime_builtin_theme(str(self._ui_settings.get("builtin_theme", "inaes_light")))
         RUNTIME_LOG_LEVEL = str(self._ui_settings.get("diagnostics_level", "normal"))
         RUNTIME_SAVE_LOG_FILE = bool(self._ui_settings.get("save_log_file", False))
         RUNTIME_LOG_FILE_PATH = str(self._ui_settings.get("log_file_path", "") or "").strip()
@@ -10526,7 +11715,7 @@ class MainWindow(QMainWindow):
         ok, msg = apply_appearance(
             app,
             engine="inaes",
-            builtin_theme=str(self._ui_settings.get("builtin_theme", "inaes_dark")),
+            builtin_theme=str(self._ui_settings.get("builtin_theme", "inaes_light")),
             qt_theme="",
             font_size=int(self._ui_settings.get("font_size", 13)),
             compact=bool(self._ui_settings.get("compact", False)),
@@ -10833,6 +12022,7 @@ class MainWindow(QMainWindow):
                 "active_tab_index": int(self.tabs.currentIndex()) if isinstance(self.tabs, QTabWidget) else 0,
             },
             "data_upload": self.tab_data_upload.export_session_state() if self.tab_data_upload is not None else {},
+            "nm_at_temperatures": self.tab_freezing_curves.nm_at_temps_session_state(),
             "ui_settings": dict(self._ui_settings),
         }
         return payload
@@ -10859,7 +12049,15 @@ class MainWindow(QMainWindow):
         if not isinstance(payload, dict):
             return False
 
-        self._ui_settings = self._sanitize_ui_settings(payload.get("ui_settings"))
+        saved_ui = payload.get("ui_settings")
+        if isinstance(saved_ui, dict):
+            try:
+                saved_ver = int(float(saved_ui.get("theme_default_version", 0) or 0))
+            except Exception:
+                saved_ver = 0
+            if saved_ver < UI_THEME_DEFAULT_VERSION:
+                saved_ui = {**saved_ui, "builtin_theme": "inaes_light"}
+        self._ui_settings = self._sanitize_ui_settings(saved_ui)
         self._apply_ui_settings(show_status=False)
 
         if not bool(self._ui_settings.get("session_restore_on_startup", True)):
@@ -10886,6 +12084,9 @@ class MainWindow(QMainWindow):
             data_payload = payload.get("data_upload", {})
             if isinstance(data_payload, dict):
                 self.tab_data_upload.restore_session_state(data_payload)
+        nmt_payload = payload.get("nm_at_temperatures", {})
+        if isinstance(nmt_payload, dict):
+            self.tab_freezing_curves.restore_nm_at_temps_session_state(nmt_payload)
 
         if isinstance(self.tabs, QTabWidget):
             # UX rule: app always opens on Data Upload tab.

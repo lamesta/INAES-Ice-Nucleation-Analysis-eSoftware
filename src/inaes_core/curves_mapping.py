@@ -7,6 +7,13 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
+from inaes_core.contracts import (
+    NO_LOCATION,
+    NO_SIZE,
+    SAMPLE_TYPE_LABORATORY,
+    normalize_sample_type,
+)
+
 
 @dataclass
 class CurvesMappingConfig:
@@ -30,6 +37,10 @@ class CurvesMappingConfig:
     auto_dilution_from_sample: bool = True
     auto_control_from_sample: bool = True
     control_detection_keywords: str = "MilliQ,milli-q,blank,control,ctrl,mq"
+
+    # "environmental" / "laboratory". None keeps the legacy behaviour driven by
+    # use_size_grouping / use_location_grouping (pseudo-size 'b_5_m').
+    sample_type: Any = None
 
 
 def _canon_col(c: str) -> str:
@@ -432,6 +443,73 @@ def _repair_control_labels_with_sample_keywords(
     return ctrl_series.fillna("No").astype(str), notes
 
 
+def _blank_mask(values: pd.Series) -> pd.Series:
+    txt = values.astype(str).str.strip()
+    return values.isna() | (txt == "") | (txt.str.lower() == "nan") | (txt.str.lower() == "none")
+
+
+def assign_size_location_by_sample_type(
+    df: pd.DataFrame,
+    *,
+    sample_type: Any,
+    size_mapped: bool,
+    location_mapped: bool,
+    parsed_size: pd.Series,
+    manual_size: Any = None,
+    manual_location: Any = None,
+) -> list[str]:
+    """Fill df['Size'] and df['Location'] (in place) for a sample type.
+
+    Environmental: Size from the mapped column, else parsed from the sample
+    name, else the manual value, else NO_SIZE. Location from the mapped
+    column, else the manual value, else NO_LOCATION.
+    Laboratory: no size fraction and no location (NO_SIZE / NO_LOCATION).
+    """
+    warnings: list[str] = []
+    stype = normalize_sample_type(sample_type)
+    if stype == SAMPLE_TYPE_LABORATORY:
+        df["Size"] = NO_SIZE
+        df["Location"] = NO_LOCATION
+        warnings.append("Laboratory samples: no Size and no Location.")
+        return warnings
+
+    manual_size_raw = str(manual_size or "").strip()
+    manual_size_norm = (_normalize_size_label(manual_size_raw) or manual_size_raw) if manual_size_raw else None
+    if size_mapped:
+        size = df["Size"].map(_normalize_size_label).astype(object)
+    else:
+        size = pd.Series([None] * len(df), index=df.index, dtype=object)
+    missing = _blank_mask(size)
+    fill = missing & parsed_size.notna()
+    if fill.any():
+        size = size.where(~fill, parsed_size)
+        if not size_mapped:
+            warnings.append(f"Size inferred from the sample name in {int(fill.sum())} rows.")
+    missing = _blank_mask(size)
+    if missing.any() and manual_size_norm:
+        size = size.where(~missing, manual_size_norm)
+        warnings.append(f"Size '{manual_size_norm}' used for {int(missing.sum())} rows without a size.")
+    missing = _blank_mask(size)
+    if missing.any():
+        size = size.where(~missing, NO_SIZE)
+    df["Size"] = size.astype(str)
+
+    manual_loc = str(manual_location or "").strip()
+    if location_mapped:
+        loc = df["Location"].astype(object)
+    else:
+        loc = pd.Series([None] * len(df), index=df.index, dtype=object)
+    missing = _blank_mask(loc) | (loc.astype(str).str.strip() == "(unknown)")
+    if missing.any() and manual_loc:
+        loc = loc.where(~missing, manual_loc)
+        warnings.append(f"Location '{manual_loc}' used for {int(missing.sum())} rows without a location.")
+    missing = _blank_mask(loc)
+    if missing.any():
+        loc = loc.where(~missing, NO_LOCATION)
+    df["Location"] = loc.astype(str).str.strip()
+    return warnings
+
+
 def _build_sample_id_for_curves(df: pd.DataFrame) -> pd.Series:
     return (
         df["Sample"].astype(str)
@@ -535,7 +613,20 @@ def standardize_curves_df(
     size_single_label_txt = str(cfg.size_single_label or "").strip() or "SingleGroup"
     size_mapped = "Size" in resolved
 
-    if not use_size_grouping_b:
+    sample_type_norm = normalize_sample_type(cfg.sample_type)
+    if sample_type_norm is not None:
+        warnings.extend(
+            assign_size_location_by_sample_type(
+                df,
+                sample_type=sample_type_norm,
+                size_mapped=size_mapped,
+                location_mapped="Location" in resolved,
+                parsed_size=parsed_size,
+                manual_size=cfg.manual_size_value,
+                manual_location=cfg.manual_location_value,
+            )
+        )
+    elif not use_size_grouping_b:
         df["Size"] = "b_5_m"
         df["Size.group.label"] = size_single_label_txt
         warnings.append(
@@ -596,7 +687,9 @@ def standardize_curves_df(
     loc_single_label = str(cfg.location_single_label or "").strip() or "(single_location)"
     loc_mapped = "Location" in resolved
 
-    if not use_location_grouping_b:
+    if sample_type_norm is not None:
+        pass  # Location already assigned with Size above.
+    elif not use_location_grouping_b:
         df["Location"] = loc_single_label
         warnings.append(f"Location grouping disabled; all rows assigned to '{loc_single_label}'.")
     else:
@@ -725,6 +818,11 @@ def standardize_curves_df(
     out["Sample_ID"] = _build_sample_id_for_curves(out)
     out["Sample.name"] = sample_series_for_detection.astype(str)
     out["Dilution"] = out["Dilution.factor"]
+    # Keep the per-row normalization of INAES RAW exports, so a table that mixes
+    # normalization types (e.g. soil and air) can still be viewed one type at a time.
+    for c in ("normalization_method", "normalization_label", "normalization_units"):
+        if c in df.columns:
+            out[c] = df[c].astype(str)
 
     return out, warnings, resolved
 

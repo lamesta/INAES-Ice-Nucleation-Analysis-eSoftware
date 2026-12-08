@@ -3,8 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import re
+
 import numpy as np
 import pandas as pd
+
+from inaes_core.contracts import NO_SIZE
 
 
 def _fmt_bin_edge(v: float) -> str:
@@ -82,6 +86,14 @@ def _build_numeric_group_ranges(
     return out, note
 
 
+_NM_TEMPERATURE_METRIC_RE = re.compile(r"^nM(pos)?\d+(_\d+)?$")
+
+
+def is_nm_temperature_metric(name: Any) -> bool:
+    """True for nM10, nM15 and the nm(T) metric names produced by metadata_nm."""
+    return bool(_NM_TEMPERATURE_METRIC_RE.match(str(name or "").strip()))
+
+
 @dataclass
 class BoxplotConfig:
     y_metric: str = "nM10"
@@ -101,7 +113,9 @@ def available_group_columns(metadata_with_nm: pd.DataFrame) -> list[str]:
     preferred = ["Location", "Batch", "Site", "Region", "Sample"]
     nm_like = {"nM10_b5", "nM15_b5", "nM10_b02", "nM15_b02"}
     cols = [c for c in preferred if c in df.columns]
-    others = [c for c in df.columns if c not in nm_like]
+    # nm(T) values of samples without a size fraction (nM10, nM15, nM12, ...)
+    # are responses, not groups.
+    others = [c for c in df.columns if c not in nm_like and not is_nm_temperature_metric(c)]
     out: list[str] = []
     for c in cols + others:
         if c not in out:
@@ -114,15 +128,21 @@ def prepare_boxplot_points(metadata_with_nm: pd.DataFrame, cfg: BoxplotConfig) -
     d.columns = [str(c) for c in d.columns]
 
     y_choice = str(cfg.y_metric or "nM10")
-    if y_choice not in ["nM10", "nM15"]:
-        raise ValueError("Invalid y metric. Use nM10 or nM15.")
+    # nM10 / nM15 plus the LOESS nm(T) metrics at user-selected temperatures
+    # (metadata_nm names them nM12, nM20_5, nMpos2, ...).
+    if not is_nm_temperature_metric(y_choice):
+        raise ValueError("Invalid y metric. Use nM10, nM15 or an nm(T) metric such as nM12.")
     size_choice = str(cfg.size_choice or "b_5_m")
     if size_choice == "b_5_m":
-        ycol = "nM10_b5" if y_choice == "nM10" else "nM15_b5"
+        ycol = f"{y_choice}_b5"
     elif size_choice == "b_02_m":
-        ycol = "nM10_b02" if y_choice == "nM10" else "nM15_b02"
+        ycol = f"{y_choice}_b02"
+    elif size_choice == NO_SIZE:
+        # Samples without a size fraction: metadata_nm writes nM10 / nM15 / nm(T)
+        # without a suffix.
+        ycol = y_choice
     else:
-        raise ValueError("Invalid size choice. Use b_5_m or b_02_m.")
+        raise ValueError(f"Invalid size choice. Use b_5_m, b_02_m or {NO_SIZE}.")
     if ycol not in d.columns:
         raise ValueError(f"Column not found for selected response: {ycol}")
 
@@ -168,4 +188,3 @@ def prepare_boxplot_points(metadata_with_nm: pd.DataFrame, cfg: BoxplotConfig) -
         f"scale={cfg.scale} | {group_note}"
     )
     return d, status, ycol, group_plot_col, x_levels
-

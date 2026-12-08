@@ -199,7 +199,9 @@ def available_correlation_options(metadata_with_nm: pd.DataFrame) -> dict[str, l
     if ("nM15_b5" in df.columns) or ("nM15_b02" in df.columns):
         y_opts.append("nM15")
     # Keep legacy ordering parity: size-aware selectors first, then all numeric columns.
-    y_opts += list(numeric_cols)
+    # (nM10 / nM15 of samples without a size fraction are plain columns with
+    # the same name: listed once.)
+    y_opts += [c for c in numeric_cols if c not in y_opts]
     x_opts = numeric_cols
     locs = sorted(df["Location"].dropna().astype(str).unique().tolist()) if "Location" in df.columns else []
     return {"x": x_opts, "y": y_opts, "locations": locs}

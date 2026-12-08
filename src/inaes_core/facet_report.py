@@ -24,6 +24,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from inaes_core.contracts import NO_SIZE
 from inaes_core.kneepoint_report import kp_figure_bytes, sanitize_file_stem
 
 COLOR_MODE_OPTIONS: list[tuple[str, str]] = [
@@ -135,7 +136,12 @@ def assign_report_panels(points: pd.DataFrame, *, sample_col: str = "Sample", si
     d = points.copy()
     multi_size = size_col in d.columns and d[size_col].astype(str).nunique() > 1
     if multi_size:
-        d["Panel"] = d[sample_col].astype(str) + " | " + d[size_col].astype(str)
+        size_txt = d[size_col].astype(str)
+        d["Panel"] = np.where(
+            size_txt == NO_SIZE,
+            d[sample_col].astype(str),
+            d[sample_col].astype(str) + " | " + size_txt,
+        )
     else:
         d["Panel"] = d[sample_col].astype(str)
     return d
