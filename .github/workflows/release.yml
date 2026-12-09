@@ -77,6 +77,45 @@ jobs:
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/build_windows_distribution.ps1
 
+      # Run the built INAES.exe through RAW -> Vali -> Use analyzed file ->
+      # Freezing Curves / Compare Samples FC / Frozen Fraction (see
+      # src/inaes_desktop/selftest.py). A crash, hang or failed check fails the job.
+      - name: Self-test the built Windows app
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "inaes_selftest"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $env:INAES_SELFTEST_OUT = $out
+          $env:INAES_SELFTEST_RAW = (Resolve-Path "demo_data/INAES_trial_raw_micropinguin.csv").Path
+          $env:INAES_SELFTEST_TIMEOUT = "420"
+          $env:INAES_CRASH_LOG_FILE = Join-Path $out "crash.log"
+          $env:INAES_DESKTOP_SESSION_FILE = Join-Path $out "session.json"
+          $p = Start-Process -FilePath "dist\INAES\INAES.exe" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(540000)) {
+            Stop-Process -Id $p.Id -Force
+            Write-Host "::error::INAES self-test did not finish in time"
+            exit 1
+          }
+          $code = $p.ExitCode
+          Write-Host "INAES self-test exit code: $code"
+          Write-Host "----- selftest.log -----"
+          Get-Content (Join-Path $out "selftest.log") -ErrorAction SilentlyContinue
+          Write-Host "----- crash.log -----"
+          Get-Content (Join-Path $out "crash.log") -Encoding UTF8 -ErrorAction SilentlyContinue
+          if ($code -ne 0) {
+            Write-Host "::error::INAES self-test failed (exit code $code)"
+            exit 1
+          }
+
+      - name: Upload self-test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: INAES-Windows-selftest
+          path: ${{ runner.temp }}/inaes_selftest
+          if-no-files-found: warn
+
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:

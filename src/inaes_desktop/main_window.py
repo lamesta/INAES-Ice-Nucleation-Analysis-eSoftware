@@ -148,6 +148,7 @@ from inaes_core.contracts import (
 )
 from inaes_core.normalization_types import METHOD_SHORT_LABELS, TYPE_LABELS, methods_present, type_of_method
 from inaes_core.sample_sheet import build_raw_sample_sheet
+from inaes_desktop.crash_log import watch_web_view
 from inaes_desktop.input_guard import protect_value_widgets
 from inaes_desktop.plate_dialog import PlateSampleSheetDialog
 from inaes_desktop.long_task import LongTaskWorker
@@ -888,6 +889,7 @@ def _set_plotly_html(view: QWebEngineView, fig: go.Figure) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     out = cache_dir / f"plot_{uuid.uuid4().hex}.html"
     out.write_text(html, encoding="utf-8")
+    watch_web_view(view)
     view.load(QUrl.fromLocalFile(str(out)))
 
     # Best-effort cache pruning to avoid unbounded temp growth.

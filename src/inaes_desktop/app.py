@@ -111,8 +111,20 @@ def _apply_app_icon(app: QApplication) -> None:
 
 
 def run() -> None:
+    try:
+        from inaes_desktop.crash_log import install_crash_logging
+
+        install_crash_logging()
+    except Exception:
+        pass
     _configure_qtwebengine_process()
     app = QApplication(sys.argv)
+    try:
+        from inaes_desktop.crash_log import detach_qt_message_handler
+
+        app.aboutToQuit.connect(detach_qt_message_handler)
+    except Exception:
+        pass
     # Force the Fusion style so the custom QSS theme (tab bar, radii, sliders)
     # actually renders instead of being overridden by the native macOS/Windows
     # widget chrome, which largely ignores stylesheet rules for QTabBar/QPushButton.
@@ -153,4 +165,9 @@ def run() -> None:
             win.statusBar().showMessage("Startup warnings: " + " | ".join(startup_warnings), 9000)
         except Exception:
             pass
+    # Scripted end-to-end self-test (CI only): dormant unless INAES_SELFTEST_OUT is set.
+    if os.environ.get("INAES_SELFTEST_OUT", "").strip():
+        from inaes_desktop.selftest import schedule_selftest
+
+        schedule_selftest(app, win)
     sys.exit(app.exec())
