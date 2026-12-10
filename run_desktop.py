@@ -59,6 +59,12 @@ def main() -> None:
     if _run_choreographer_wrapper_if_requested():
         return
     _bootstrap_src_path()
+    if "--inaes-graphics-probe" in sys.argv[1:]:
+        # Graphics compatibility probe started by INAES itself (see graphics_check.py).
+        from inaes_desktop.graphics_check import run_probe_child
+
+        run_probe_child(sys.argv)
+        return
     from inaes_desktop.app import run
 
     run()

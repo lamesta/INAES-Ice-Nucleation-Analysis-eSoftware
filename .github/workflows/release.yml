@@ -90,6 +90,10 @@ jobs:
           $env:INAES_SELFTEST_TIMEOUT = "420"
           $env:INAES_CRASH_LOG_FILE = Join-Path $out "crash.log"
           $env:INAES_DESKTOP_SESSION_FILE = Join-Path $out "session.json"
+          # GitHub runners have no usable GPU for WebGL: the startup graphics check
+          # (src/inaes_desktop/graphics_check.py) must detect it and switch to software
+          # rendering, otherwise Freezing Curves / Compare fail the WebGL check below.
+          Remove-Item Env:QTWEBENGINE_CHROMIUM_FLAGS -ErrorAction SilentlyContinue
           $p = Start-Process -FilePath "dist\INAES\INAES.exe" -PassThru
           $null = $p.Handle
           if (-not $p.WaitForExit(540000)) {
@@ -101,6 +105,8 @@ jobs:
           Write-Host "INAES self-test exit code: $code"
           Write-Host "----- selftest.log -----"
           Get-Content (Join-Path $out "selftest.log") -ErrorAction SilentlyContinue
+          Write-Host "----- graphics_v1.json -----"
+          Get-Content (Join-Path $out "graphics_v1.json") -ErrorAction SilentlyContinue
           Write-Host "----- crash.log -----"
           Get-Content (Join-Path $out "crash.log") -Encoding UTF8 -ErrorAction SilentlyContinue
           if ($code -ne 0) {

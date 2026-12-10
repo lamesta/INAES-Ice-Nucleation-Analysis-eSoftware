@@ -148,6 +148,7 @@ from inaes_core.contracts import (
 )
 from inaes_core.normalization_types import METHOD_SHORT_LABELS, TYPE_LABELS, methods_present, type_of_method
 from inaes_core.sample_sheet import build_raw_sample_sheet
+from inaes_desktop import graphics_check
 from inaes_desktop.crash_log import watch_web_view
 from inaes_desktop.input_guard import protect_value_widgets
 from inaes_desktop.plate_dialog import PlateSampleSheetDialog
@@ -582,6 +583,54 @@ def _plotly_layout_base(title: str | None) -> dict:
     if title_txt:
         layout["title"] = {"text": title_txt, "x": 0.02, "y": 0.985, "yanchor": "top"}
     return layout
+
+
+def _webgl_scatter_cls():
+    """go.Scattergl normally; go.Scatter (SVG) when the graphics check chose 'svg' mode."""
+    return go.Scattergl if graphics_check.use_webgl() else go.Scatter
+
+
+def _place_legend_below_plot(fig: go.Figure, *, plot_h: int, view_width: int) -> int:
+    """Put a horizontal legend in its own band under the x axis.
+
+    The band is added to ``plot_h``, so the data area keeps the height chosen by
+    the user however many traces there are; past ``max_band`` px the legend
+    scrolls inside the band. Returns the total figure height (the caller must use
+    it for both ``fig.layout.height`` and the view minimum height).
+    """
+    names = [str(getattr(t, "name", "") or "") for t in fig.data if getattr(t, "showlegend", None) is not False]
+    if len(names) <= 1:
+        fig.update_layout(height=plot_h)
+        return plot_h
+    margin = getattr(fig.layout, "margin", None)
+    m_l = int(getattr(margin, "l", None) or 88)
+    m_r = int(getattr(margin, "r", None) or 28)
+    m_b = int(getattr(margin, "b", None) or 84)
+    avail = max(300, int(view_width) - m_l - m_r - 24)
+    longest = max((len(n) for n in names), default=8)
+    entry_px = 44 + 7 * min(longest, 40)
+    ncols = max(1, min(len(names), avail // max(1, entry_px)))
+    rows = -(-len(names) // ncols)
+    row_px = 22
+    max_band = 240
+    band = min(max_band, rows * row_px + 12)
+    fig.update_layout(
+        height=plot_h + band + 8,
+        margin=dict(b=m_b + band + 8),
+        legend=dict(
+            orientation="h",
+            xref="paper",
+            x=0.0,
+            xanchor="left",
+            yref="container",
+            y=0.0,
+            yanchor="bottom",
+            entrywidth=int(avail // ncols),
+            entrywidthmode="pixels",
+            maxheight=band,
+        ),
+    )
+    return plot_h + band + 8
 
 
 def _compose_optional_plot_title(main_title: Any, subtitle: Any = "") -> str | None:
@@ -6009,7 +6058,7 @@ class FreezingCurvesTab(QWidget):
                 sym = symbol_map.get(str(loc), "circle")
                 name = str(col_key) if (color_by == "Location" or str(loc) == NO_LOCATION) else f"{col_key} | {loc}"
                 fig.add_trace(
-                    go.Scattergl(
+                    _webgl_scatter_cls()(
                         x=gg["Freezing.temperature"],
                         y=gg["nm"],
                         mode="markers",
@@ -6045,7 +6094,13 @@ class FreezingCurvesTab(QWidget):
             bg_mode=str(self.cb_bg_mode.currentData() or "white"),
             y_is_log=True,
         )
+        # Exports keep the previous layout (legend above the plot, fully shown):
+        # a scrolling legend would be cut in a static image.
         self._last_main_fig = go.Figure(fig)
+        # On screen the legend gets its own band under the plot (scrolls when long),
+        # so many samples never squash the data area.
+        total_h = _place_legend_below_plot(fig, plot_h=plot_h, view_width=max(700, int(self.main_plot.width())))
+        self.main_plot.setMinimumHeight(total_h)
         _set_plotly_html(self.main_plot, fig)
         return color_by
 
@@ -6653,7 +6708,7 @@ class CompareSamplesTab(QWidget):
                     if ctrl == "Yes":
                         name += " (control)"
                     fig.add_trace(
-                        go.Scattergl(
+                        _webgl_scatter_cls()(
                             x=gg["Freezing.temperature"],
                             y=gg["nm"],
                             mode="markers",
@@ -11283,6 +11338,27 @@ class SettingsDialog(QDialog):
         self.cb_perf_profile.addItem("Balanced", "balanced")
         self.cb_perf_profile.addItem("Speed (lighter interactivity)", "speed")
         perf_form.addRow("Plotly profile", self.cb_perf_profile)
+        self.cb_graphics_mode = QComboBox()
+        self.cb_graphics_mode.addItem("Automatic (check the graphics card)", "auto")
+        self.cb_graphics_mode.addItem("Graphics card (GPU)", "gpu")
+        self.cb_graphics_mode.addItem("Compatibility WebGL (CPU renderer)", "compat")
+        self.cb_graphics_mode.addItem("SVG (no WebGL, slower with many points)", "svg")
+        self.cb_graphics_mode.setToolTip(
+            "How the Freezing Curves and Compare Samples FC plots are drawn. Use a compatibility mode if "
+            "those tabs close INAES or show 'WebGL is not supported'. Applies after a restart."
+        )
+        idx = self.cb_graphics_mode.findData(graphics_check.user_mode())
+        self.cb_graphics_mode.setCurrentIndex(max(0, idx))
+        perf_form.addRow("Plot graphics", self.cb_graphics_mode)
+        self.chk_graphics_recheck = QCheckBox("Check the graphics card again at the next start")
+        perf_form.addRow("", self.chk_graphics_recheck)
+        self.lbl_graphics_now = QLabel(
+            f"In use now: {graphics_check.describe_current()}"
+            + (f" ({graphics_check.CURRENT.get('reason')})" if graphics_check.CURRENT.get("reason") else "")
+            + ". Changes apply after a restart (Reboot session)."
+        )
+        self.lbl_graphics_now.setWordWrap(True)
+        perf_form.addRow("", self.lbl_graphics_now)
         tab_export_lay.addWidget(perf_box)
         tab_export_lay.addStretch(1)
         tabs.addTab(tab_export, "Export")
@@ -11843,6 +11919,16 @@ class MainWindow(QMainWindow):
         dlg.request_reboot.connect(self._reboot_application)
         if dlg.exec() != QDialog.Accepted:
             return
+        try:
+            new_gfx = str(dlg.cb_graphics_mode.currentData() or "auto")
+            if new_gfx != graphics_check.user_mode():
+                graphics_check.set_user_mode(new_gfx)
+                self._append_runtime_log(f"Plot graphics set to '{new_gfx}' (applies after restart).", level="info")
+            if dlg.chk_graphics_recheck.isChecked():
+                graphics_check.request_recheck()
+                self._append_runtime_log("Graphics check scheduled for the next start.", level="info")
+        except Exception as exc:
+            self._append_runtime_log(f"Graphics setting not saved: {exc}", level="warning")
         self._ui_settings = self._sanitize_ui_settings(dlg.values())
         self._apply_ui_settings(show_status=True)
         self.save_session_state_now(force=True)
@@ -11952,6 +12038,7 @@ class MainWindow(QMainWindow):
             return
         self._append_runtime_log("Reboot requested by user.", level="warning")
         self.save_session_state_now(force=True)
+        graphics_check.mark_clean_exit()
         try:
             os.execl(sys.executable, sys.executable, *sys.argv)
         except Exception as exc:
@@ -11959,6 +12046,11 @@ class MainWindow(QMainWindow):
             self._append_runtime_log(f"Reboot failed: {exc}", level="error")
 
     def _run_preflight_on_startup(self) -> None:
+        if graphics_check.CURRENT:
+            self._append_runtime_log(
+                f"Graphics: {graphics_check.describe_current()} | {graphics_check.CURRENT.get('reason', '')}",
+                level="info",
+            )
         policy = str(self._ui_settings.get("preflight_policy", "warn") or "warn").strip().lower()
         if policy == "skip":
             self._append_runtime_log("Preflight skipped by policy.", level="info")

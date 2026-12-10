@@ -118,11 +118,31 @@ def run() -> None:
     except Exception:
         pass
     _configure_qtwebengine_process()
+    graphics_note = ""
+    try:
+        # Decide GPU vs software WebGL before Qt WebEngine starts (probe runs in a child process).
+        from inaes_desktop.graphics_check import prepare_graphics
+
+        gfx = prepare_graphics()
+        if gfx.get("mode") == "compat":
+            graphics_note = "Plots use a CPU WebGL renderer (compatibility mode): " + str(gfx.get("reason") or "")
+        elif gfx.get("mode") == "svg":
+            graphics_note = "Freezing Curves / Compare plots are drawn as SVG (compatibility mode): " + str(
+                gfx.get("reason") or ""
+            )
+    except Exception as exc:
+        print(f"INAES graphics check warning: {exc}", file=sys.stderr)
     app = QApplication(sys.argv)
     try:
         from inaes_desktop.crash_log import detach_qt_message_handler
 
         app.aboutToQuit.connect(detach_qt_message_handler)
+    except Exception:
+        pass
+    try:
+        from inaes_desktop.graphics_check import mark_clean_exit
+
+        app.aboutToQuit.connect(mark_clean_exit)
     except Exception:
         pass
     # Force the Fusion style so the custom QSS theme (tab bar, radii, sliders)
@@ -163,6 +183,11 @@ def run() -> None:
     if startup_warnings:
         try:
             win.statusBar().showMessage("Startup warnings: " + " | ".join(startup_warnings), 9000)
+        except Exception:
+            pass
+    elif graphics_note:
+        try:
+            win.statusBar().showMessage(graphics_note, 15000)
         except Exception:
             pass
     # Scripted end-to-end self-test (CI only): dormant unless INAES_SELFTEST_OUT is set.

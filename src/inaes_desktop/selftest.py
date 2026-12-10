@@ -8,7 +8,8 @@ drives the built executable through the same path a user follows:
     -> Freezing Curves -> Compare Samples FC -> Frozen Fraction
 
 and checks, for every plot tab, that the analysis status is OK, that the Plotly
-plots actually render inside Qt WebEngine and that a zoom is applied.
+plots render inside Qt WebEngine (Plotly's "WebGL is not supported" notice
+counts as a failure) and that a zoom is applied and changes the screen pixels.
 
 Environment:
     INAES_SELFTEST_OUT      output folder (result JSON, log, screenshots)  [required]
@@ -36,13 +37,16 @@ from PySide6.QtWidgets import QApplication, QTabWidget, QWidget
 _PLOT_STATE_JS = """
 (function () {
   var d = document.querySelector('.js-plotly-plot');
-  if (!d || !d._fullLayout) { return JSON.stringify({ready: false}); }
+  var body = (document.body && document.body.innerText) || '';
+  var noWebgl = !!document.querySelector('.no-webgl') || body.indexOf('WebGL is not supported') >= 0;
+  if (!d || !d._fullLayout) { return JSON.stringify({ready: false, no_webgl: noWebgl}); }
   var xr = (d._fullLayout.xaxis && d._fullLayout.xaxis.range) || null;
   return JSON.stringify({
     ready: true,
     traces: (d.data || []).length,
     svg: document.querySelectorAll('.main-svg').length,
     canvas: document.querySelectorAll('canvas').length,
+    no_webgl: noWebgl,
     xrange: xr
   });
 })();
@@ -154,6 +158,12 @@ class _SelfTest:
     # --------------------------------------------------------------- scenario
     def run(self) -> int:
         self.log(f"start | platform={platform.platform()} | raw={self.raw}")
+        try:
+            from inaes_desktop import graphics_check
+
+            self.log(f"graphics | {graphics_check.CURRENT}")
+        except Exception:
+            pass
         if not self.raw.is_file():
             raise _SelfTestFailed(f"RAW file not found: {self.raw}")
         self.pump(1.5)
@@ -225,6 +235,12 @@ class _SelfTest:
             rendered += 1
         if rendered == 0:
             raise _SelfTestFailed(f"{label}: no Plotly plot rendered in {len(views)} view(s)")
+        no_webgl = [i for i, v in enumerate(views) if self.plot_state(v).get("no_webgl")]
+        if no_webgl:
+            raise _SelfTestFailed(
+                f"{label}: Plotly reports 'WebGL is not supported' in view(s) {no_webgl}; "
+                "WebGL plots (Scattergl) cannot be drawn on this machine"
+            )
         # Give Chromium a few seconds: the user-reported crash came a few seconds after loading.
         self.pump(4.0)
         view = next(v for v in views if self.plot_state(v).get("ready"))
@@ -245,7 +261,7 @@ class _SelfTest:
         after_px = self.grab_region(view).toImage()
         px_changed = before_px != after_px
         if not px_changed:
-            self.warnings.append(f"{label}: screen pixels did not change after zoom (screen capture may be unavailable)")
+            raise _SelfTestFailed(f"{label}: screen pixels did not change after zoom (plot not drawn on screen?)")
         self.step(
             label,
             views=len(views),
@@ -258,8 +274,16 @@ class _SelfTest:
 
     # ------------------------------------------------------------------ finish
     def finish(self, code: int, error: str = "") -> None:
+        try:
+            from inaes_desktop import graphics_check
+
+            graphics = dict(graphics_check.CURRENT)
+            graphics_check.mark_clean_exit()
+        except Exception:
+            graphics = {}
         result = {
             "passed": code == 0,
+            "graphics": graphics,
             "exit_code": code,
             "error": error,
             "steps": self.steps,
