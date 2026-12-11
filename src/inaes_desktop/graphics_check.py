@@ -42,14 +42,15 @@ from typing import Any
 PROBE_ARG = "--inaes-graphics-probe"
 PROBE_VERSION = 2
 PROBE_TIMEOUT_S = 45.0
+COMPAT_PROBE_TIMEOUT_S = 20.0
 MODES = ("auto", "gpu", "compat", "svg")
 WEBGL_MODES = ("gpu", "compat")
 
 # Chromium flags for a CPU WebGL renderer, tried in order. Unknown flags are ignored
 # by Chromium, so a candidate counts only if WebGL then reports a CPU renderer.
+# ("--use-angle=warp" was dropped: on the GitHub Windows runner it hung > 45 s.)
 if sys.platform.startswith("win"):
     COMPAT_CANDIDATES = [
-        "--use-gl=angle --use-angle=warp --ignore-gpu-blocklist",
         "--use-gl=angle --use-angle=d3d11-warp --ignore-gpu-blocklist",
         "--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist",
     ]
@@ -132,7 +133,7 @@ def _compat_or_svg(state_reason: str) -> tuple[str, str, str, list[dict[str, Any
     """Try the CPU WebGL renderers; fall back to SVG. Returns (mode, flags, reason, tried)."""
     tried: list[dict[str, Any]] = []
     for cand in COMPAT_CANDIDATES:
-        res = run_probe("compat", cand)
+        res = run_probe("compat", cand, timeout_s=COMPAT_PROBE_TIMEOUT_S)
         tried.append(res)
         _log(f"compat probe: {res}")
         if res.get("ok") and is_cpu_renderer(res.get("renderer")):
@@ -192,7 +193,7 @@ def _probe_command(mode: str, out_json: Path) -> list[str]:
     return [sys.executable, str(run_desktop), PROBE_ARG, mode, str(out_json)]
 
 
-def run_probe(mode: str, flags: str = "") -> dict[str, Any]:
+def run_probe(mode: str, flags: str = "", timeout_s: float = PROBE_TIMEOUT_S) -> dict[str, Any]:
     """Run the probe in a separate process with the given Chromium ``flags``."""
     t0 = time.monotonic()
     out_json = Path(tempfile.gettempdir()) / f"inaes_graphics_probe_{os.getpid()}_{int(t0 * 1000)}.json"
@@ -210,7 +211,7 @@ def run_probe(mode: str, flags: str = "") -> dict[str, Any]:
         proc = subprocess.run(
             _probe_command(mode, out_json),
             env=env,
-            timeout=PROBE_TIMEOUT_S,
+            timeout=timeout_s,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
@@ -228,7 +229,7 @@ def run_probe(mode: str, flags: str = "") -> dict[str, Any]:
             result["ok"] = False
             result["reason"] = "probe process wrote no result"
     except subprocess.TimeoutExpired:
-        result["reason"] = f"probe did not finish within {PROBE_TIMEOUT_S:.0f} s"
+        result["reason"] = f"probe did not finish within {timeout_s:.0f} s"
     except Exception as exc:
         result["reason"] = f"probe could not start: {exc}"
     finally:
